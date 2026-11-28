@@ -200,7 +200,7 @@ class Irreps(tuple):
 
     def __mul__(self, other) -> "Irreps":
         if isinstance(other, Irreps):
-            raise NotImplementedError("Use o3.TensorProduct for this, see the documentation")
+            raise NotImplementedError("Use LunaEquivariance.TensorProduct to compute tensor products")
         return Irreps(super().__mul__(other))
 
     def __rmul__(self, other) -> "Irreps":
