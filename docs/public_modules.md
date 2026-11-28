@@ -4,8 +4,6 @@ LunaEquivariance provides functions and PyTorch modules. Linear, Norm,
 SphericalHarmonics, Activation, Gate, NormActivation and Dropout also accept
 existing e3nn modules.
 
-Other symbols in `o3` and `nn` delegate to e3nn.
-
 ## Convert existing modules
 
 Pass an e3nn module to the corresponding constructor to retain its configuration,

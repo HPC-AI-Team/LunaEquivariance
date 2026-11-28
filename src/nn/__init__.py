@@ -1,14 +1,6 @@
-"""e3nn-style namespace with accelerated equivariant operators."""
+"""Neural network layers for equivariant models."""
 
 from importlib import import_module
-
-
-try:
-    from e3nn import nn as _reference_namespace
-except ModuleNotFoundError as error:
-    if error.name not in (None, "e3nn"):
-        raise
-    _reference_namespace = None
 
 _ACCELERATED = {
     'Activation': ('..modules.activation', 'LunaEqActivation'),
@@ -28,24 +20,11 @@ def __getattr__(name):
         value = getattr(import_module(module_name, __name__), symbol)
         globals()[name] = value
         return value
-    if _reference_namespace is not None:
-        return getattr(_reference_namespace, name)
-    raise AttributeError(
-        f"{__name__} has no attribute {name!r}; install e3nn to access its reference namespace"
-    )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__():
-    return sorted(
-        set(globals())
-        | set(_ACCELERATED)
-        | (set(dir(_reference_namespace)) if _reference_namespace is not None else set())
-    )
+    return sorted(set(globals()) | _ACCELERATED.keys())
 
 
-__all__ = list(_ACCELERATED)
-if _reference_namespace is not None:
-    __all__ = sorted(
-        set(__all__)
-        | {name for name in _reference_namespace.__all__ if hasattr(_reference_namespace, name)}
-    )
+__all__ = sorted(_ACCELERATED)
