@@ -65,6 +65,9 @@ can use it. In particular, UVU convolution uses external per-edge weights.
 See [Tensor Product](operators/tensor_product.md) and
 [Tensor Product Convolution](operators/tensor_product_conv.md) for supported configurations.
 
+An explicit `dtype=` sets the computation dtype and also converts the supplied
+tensor product's internal weights in place.
+
 For convolution, pass source-node features and edge features separately, and
 provide the connectivity with `graph=`.
 

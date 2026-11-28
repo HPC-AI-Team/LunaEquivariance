@@ -59,14 +59,14 @@ class TensorProduct(torch.nn.Module):
                 path_normalization=path_normalization,
                 internal_weights=internal_weights, shared_weights=shared_weights,
             )
-            if dtype is not None and tp.weight.dtype != dtype:
-                tp.to(dtype=dtype)
         modes = {instruction.connection_mode for instruction in tp.instructions}
         if len(modes) != 1 or not modes <= {"uuu", "uvu", "uvw"}:
             raise ValueError("TensorProduct requires one connection mode: uuu, uvu or uvw")
         self.mode = modes.pop()
         operators = {"uuu": LunaTPUUU, "uvu": LunaTPUVU, "uvw": LunaTPUVW}
         self.op = operators[self.mode](tp, dtype=dtype)
+        if dtype is not None and tp.weight.dtype != dtype:
+            tp.to(dtype=dtype)
         self.tp = tp
         self.irreps_in1, self.irreps_in2, self.irreps_out = tp.irreps_in1, tp.irreps_in2, tp.irreps_out
         self.instructions = tp.instructions
@@ -162,8 +162,6 @@ class TensorProductConv(TensorProduct):
                 path_normalization=path_normalization,
                 internal_weights=internal_weights, shared_weights=shared_weights,
             )
-            if dtype is not None and tp.weight.dtype != dtype:
-                tp.to(dtype=dtype)
         if metadata:
             if mode not in ("uuu", "uvu"):
                 raise ValueError('Prebuilt metadata requires mode="uuu" or mode="uvu"')
@@ -188,6 +186,8 @@ class TensorProductConv(TensorProduct):
             self.weight_numel = tp["weight_numel"]
             self.internal_weights = self.shared_weights = False
         else:
+            if tp.weight.dtype != dtype:
+                tp.to(dtype=dtype)
             self.tp = tp
             self.irreps_in1, self.irreps_in2, self.irreps_out = tp.irreps_in1, tp.irreps_in2, tp.irreps_out
             self.instructions = tp.instructions

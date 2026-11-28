@@ -335,10 +335,12 @@ def test_cuda_tensor_product_modes(dtype, internal, shared, env_shape):
     assert_cuda_report(module, args, **kwargs)
 
 
-def test_irreps_constructor_registers_internal_weights():
-    module = TensorProductConv(
-        "2x0e", "2x0e", "2x0e", [(0, 0, 0, "uuu", True)], dtype=torch.float64
-    )
+@pytest.mark.parametrize("from_e3nn", [False, True])
+def test_constructor_registers_internal_weights(from_e3nn):
+    args = ("2x0e", "2x0e", "2x0e", [(0, 0, 0, "uuu", True)])
+    if from_e3nn:
+        args = (E3nnTensorProduct(*args).float(),)
+    module = TensorProductConv(*args, dtype=torch.float64)
     assert module.internal_weights and module.shared_weights
     assert module.weight.dtype == torch.float64
     assert module.weight is dict(module.named_parameters())["tp.weight"]
