@@ -17,6 +17,8 @@ def _register_legacy_imports():
     from importlib.util import module_from_spec
     from sys import modules
 
+    from .interface import create_uuu_conv_operator, create_uvu_conv_operator
+
     def register(old_path, new_path=None):
         name = f"{__name__}.{old_path}"
         if new_path is None:
@@ -44,6 +46,14 @@ def _register_legacy_imports():
         for kernel in ("forward", "backward", "utils", *extra_kernels):
             register(f"{old}.kernels.{kernel}", f"{new}.kernels.{kernel}")
     register("uvu_conv.graph", "uvu.convolution.graph")
+
+    uuu_conv = modules[f"{__name__}.uuu_conv"]
+    uuu_conv.create_uuu_conv_operator = create_uuu_conv_operator
+    uuu_conv.__all__ = ["create_uuu_conv_operator"]
+
+    uvu_conv = modules[f"{__name__}.uvu_conv"]
+    uvu_conv.create_uvu_conv_operator = create_uvu_conv_operator
+    uvu_conv.__all__ = ["create_uvu_conv_operator"]
 
 
 _register_legacy_imports()
