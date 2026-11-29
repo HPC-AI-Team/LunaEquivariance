@@ -53,3 +53,36 @@ def test_generated_graph_tables_and_input_ownership(dtype):
     dst.zero_()
     assert graph.src.tolist() == [2, 0, 1, 0]
     assert graph.dst.tolist() == [0, 1, 1, 2]
+
+
+@pytest.mark.cuda
+def test_cuda_graph_inference_and_validation():
+    src = torch.tensor([3, 0, 2], dtype=torch.int64, device="cuda")
+    dst = torch.tensor([0, 1, 1], dtype=torch.int32, device="cuda")
+    inferred = make_graph(src, dst)
+    explicit = make_graph(src, dst, 4)
+    assert inferred.num_nodes == 4
+    for name in ("src", "dst", "src_rowptr", "dst_rowptr", "edge_ids_by_src", "node_order"):
+        torch.testing.assert_close(getattr(inferred, name), getattr(explicit, name))
+    for num_nodes in (None, 4):
+        with pytest.raises(ValueError, match="sorted"):
+            make_graph(src, dst.flip(0), num_nodes)
+        with pytest.raises(ValueError, match="nonnegative"):
+            make_graph(src - 1, dst, num_nodes)
+    with pytest.raises(ValueError, match="at least 4"):
+        make_graph(src, dst, 3)
+    with pytest.raises(ValueError, match="same device"):
+        make_graph(src, dst.cpu())
+
+
+@pytest.mark.cuda
+def test_empty_graph_can_be_built_during_cuda_capture():
+    edges = torch.empty(0, dtype=torch.int64, device="cuda")
+    make_graph(edges, edges, 3)
+    torch.cuda.synchronize()
+    capture = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(capture):
+        graph = make_graph(edges, edges, 3)
+    capture.replay()
+    assert graph.src_rowptr.tolist() == graph.dst_rowptr.tolist() == [0, 0, 0, 0]
+    assert graph.source_segments.rowptr.tolist() == [0, 1, 2, 3]

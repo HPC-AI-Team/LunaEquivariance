@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from operator import index
 
 import torch
 
 from ..utils.extension import get_cuda_arch
 from .utils.graph import get_topology_kernel
-from .uuu_conv.kernels.utils import UuuConvGraphTables
-from .uvu_conv.kernels.utils import _SOURCE_SEGMENT_EDGES
-from .uvu_conv.graph import UvuConvGraphTables, SourceSegmentTables, make_source_segments
+from .uuu.convolution.kernels.utils import UuuConvGraphTables
+from .uvu.convolution.kernels.utils import _SOURCE_SEGMENT_EDGES, FORWARD_SPLIT_THRESHOLD
+from .uvu.convolution.graph import UvuConvGraphTables, SourceSegmentTables, make_source_segments
 
 
 @dataclass(frozen=True)
@@ -29,8 +30,13 @@ class LunaTPGraph:
     source_node_order: torch.Tensor | None = None
     node_tiers: torch.Tensor | None = None
     source_segments: SourceSegmentTables | None = None
+    forward_metadata: torch.Tensor | None = None  # CPU: maximum in-degree, nodes above the split threshold
     # Each graph owns its derived tables; replace() starts with empty runtime state.
     _tables: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    @cached_property
+    def _forward_stats(self):
+        return tuple(self.forward_metadata.tolist()) if self.forward_metadata is not None else (0, 0)
 
     def store_topology(self):
         """Expose the same constructed topology to each convolution mode."""
@@ -40,10 +46,19 @@ class LunaTPGraph:
                   self.node_order)
         uuu = UuuConvGraphTables(*inputs)
         segments = self.source_segments
+        max_degree, split_nodes = self._forward_stats
+        # Unsplit graphs use the same launch layout when the topology is refreshed.
         uvu = UvuConvGraphTables(*inputs, segments,
-                                node_tiers=self.node_tiers)
+                                node_tiers=self.node_tiers,
+                                max_in_degree=max_degree if split_nodes else 0,
+                                split_nodes=split_nodes)
         self._tables[("uuu", bits)] = uuu
         self._tables[("uvu", bits)] = uvu
+
+
+torch.export.register_dataclass(
+    LunaTPGraph, serialized_type_name="LunaEquivariance.lunatp.graph.LunaTPGraph"
+)
 
 
 def make_graph(
@@ -65,21 +80,24 @@ def make_graph(
         raise ValueError("src and dst must have equal shape [edges] or [edges, 1].")
     if src.dtype not in (torch.int32, torch.int64) or dst.dtype not in (torch.int32, torch.int64):
         raise TypeError("graph indices must be int32 or int64.")
+    if src.device != dst.device:
+        raise ValueError("src and dst must be on the same device.")
     if num_nodes is not None and not isinstance(num_nodes, int):
         num_nodes = index(num_nodes)
 
     num_edges = src.numel()
     required_nodes = 0
     is_cuda = src.is_cuda
+    infer_nodes = num_nodes is None
     if is_cuda:
         kernel = get_topology_kernel(get_cuda_arch(src.device))
-        if num_nodes is None:
+        if infer_nodes and num_edges:
             low, high, unsorted = kernel.graph_bounds(src, dst)
-            if num_edges and low < 0:
+            if low < 0:
                 raise ValueError("graph indices must be nonnegative.")
             if unsorted:
                 raise ValueError("dst must be sorted in ascending order; src and edge data must follow the same order.")
-            required_nodes = high + 1 if num_edges else 0
+            required_nodes = high + 1
     elif num_edges:
         src_min, src_max = torch.aminmax(src)
         dst_min, dst_max = torch.aminmax(dst)
@@ -98,28 +116,36 @@ def make_graph(
         raise OverflowError("graph node count exceeds signed int32 capacity.")
     segment_limit = num_nodes + num_edges // _SOURCE_SEGMENT_EDGES
     bits = 64 if max(num_edges, segment_limit) >= (1 << 31) else 32
+    edge_dtype = torch.int64 if bits == 64 else torch.int32
 
     if is_cuda:
         (src_out, dst_out, src_rowptr, dst_rowptr, edge_ids_by_src, edge_ids_by_dst,
          node_order, source_node_order, node_tiers,
-         segment_nodes, segment_begin, segment_end, segment_rowptr, segment_order) = (
-            kernel.make_graph_tables(src, dst, num_nodes, bits, _SOURCE_SEGMENT_EDGES)
+         segment_nodes, segment_begin, segment_end, segment_rowptr, segment_order,
+         forward_metadata) = (
+            kernel.make_graph_tables(
+                src, dst, num_nodes, bits, _SOURCE_SEGMENT_EDGES, FORWARD_SPLIT_THRESHOLD, not infer_nodes,
+            )
         )
         source_segments = SourceSegmentTables(
             segment_nodes, segment_begin, segment_end, segment_rowptr, segment_order,
         )
     else:
-        edge_dtype = torch.int64 if bits == 64 else torch.int32
         src_rowptr = torch.empty(num_nodes + 1, device=src.device, dtype=edge_dtype)
         src_rowptr[0] = 0
         torch.cumsum(torch.bincount(src, minlength=num_nodes), 0, dtype=edge_dtype, out=src_rowptr[1:])
         dst_rowptr = torch.empty_like(src_rowptr)
         dst_rowptr[0] = 0
         torch.cumsum(torch.bincount(dst, minlength=num_nodes), 0, dtype=edge_dtype, out=dst_rowptr[1:])
+        degree = dst_rowptr.diff()
+        forward_metadata = torch.tensor([
+            degree.max().item() if num_nodes else 0,
+            (degree > FORWARD_SPLIT_THRESHOLD).sum().item(),
+        ], dtype=torch.int64, device="cpu")
         node_order = torch.argsort(dst_rowptr.diff().to(torch.int64), descending=True).to(torch.int32)
         source_node_order = torch.argsort(src_rowptr.diff(), descending=True).to(torch.int32)
-        if num_nodes and num_edges:
-            cumulative = dst_rowptr.diff().to(torch.int64)[node_order.long()].cumsum(0)
+        if num_edges:
+            cumulative = degree.to(torch.int64)[node_order.long()].cumsum(0)
             thresholds = torch.arange(1, 4, device=src.device, dtype=torch.int64) * num_edges // 4
             node_tiers = (torch.searchsorted(cumulative, thresholds) + 1).to(torch.int32)
         else:
@@ -136,6 +162,7 @@ def make_graph(
         edge_ids_by_src=edge_ids_by_src, edge_ids_by_dst=edge_ids_by_dst,
         node_order=node_order, source_node_order=source_node_order,
         node_tiers=node_tiers, source_segments=source_segments,
+        forward_metadata=forward_metadata,
     )
     graph.store_topology()
     return graph
@@ -150,9 +177,10 @@ def get_graph_with_int64_offsets(graph, *, cache=True):
     tables = tuple(getattr(graph, name) for name in names)
     if all(table is None or table.dtype == torch.int64 for table in tables):
         return graph
-    cached = graph._tables.get("int64")
-    if cached is not None:
-        return cached
+    if cache:
+        cached = graph._tables.get("int64")
+        if cached is not None:
+            return cached
     converted = {
         name: table.to(torch.int64)
         for name, table in zip(names, tables)
@@ -164,7 +192,7 @@ def get_graph_with_int64_offsets(graph, *, cache=True):
         rowptr=segments.rowptr.to(torch.int64), order=segments.order.to(torch.int64),
     )
     wide_graph = replace(graph, **converted)
-    wide_graph.store_topology()
     if cache:
+        wide_graph.store_topology()
         graph._tables["int64"] = wide_graph
     return wide_graph

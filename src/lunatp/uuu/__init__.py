@@ -1,3 +1,1 @@
-"""UUU tensor-product implementation; invoke through TensorProduct."""
-
-__all__ = []
+"""UUU tensor-product and convolution implementations."""

@@ -58,6 +58,7 @@ struct GraphStatus {
     int64_t num_segments;
     int64_t max_src_degree;
     int64_t max_dst_degree;
+    int64_t forward_split_nodes;
     unsigned src_bits_or;
     unsigned src_bits_and;
 };
@@ -142,7 +143,7 @@ template <typename Offset>
 __global__ void __launch_bounds__(256, 2) make_graph_kernel(
     const void* input_src, const void* input_dst, bool src_wide, bool dst_wide,
     int64_t src_stride, int64_t dst_stride, int64_t num_nodes, int64_t num_edges,
-    int segment_size, int radix_bits, GraphBuffers<Offset> graph) {
+    int segment_size, int forward_split_edges, int radix_bits, bool validate, GraphBuffers<Offset> graph) {
     constexpr int threads = graph_block_threads;
     constexpr int max_edge_items = graph_items_per_thread;
     const int radix_bins = 1 << radix_bits;
@@ -198,6 +199,7 @@ __global__ void __launch_bounds__(256, 2) make_graph_kernel(
         graph.status->unsorted = graph.status->num_segments =
             graph.status->max_src_degree = graph.status->max_dst_degree = 0;
         graph.status->src_bits_or = 0;
+        graph.status->forward_split_nodes = 0;
         graph.status->src_bits_and = ~0u;
         graph.segment_rowptr[0] = 0;
         graph.node_tiers[0] = graph.node_tiers[1] = graph.node_tiers[2] = static_cast<int32_t>(num_nodes);
@@ -217,10 +219,12 @@ __global__ void __launch_bounds__(256, 2) make_graph_kernel(
     for (int64_t edge = thread; edge < num_edges; edge += stride) {
         const int64_t source = graph_index(input_src, src_wide, edge * src_stride);
         const int64_t destination = graph_index(input_dst, dst_wide, edge * dst_stride);
-        minimum = min(minimum, min(source, destination));
-        maximum = max(maximum, max(source, destination));
         const int64_t previous_destination = edge > 0 ? graph_index(input_dst, dst_wide, (edge - 1) * dst_stride) : -1;
-        unsorted |= edge > 0 && destination < previous_destination;
+        if (validate) {
+            minimum = min(minimum, min(source, destination));
+            maximum = max(maximum, max(source, destination));
+            unsorted |= edge > 0 && destination < previous_destination;
+        }
         graph.src[edge] = static_cast<int32_t>(source);
         src_bits_or |= static_cast<unsigned>(source);
         src_bits_and &= static_cast<unsigned>(source);
@@ -244,9 +248,11 @@ __global__ void __launch_bounds__(256, 2) make_graph_kernel(
     if (pending_count)
         atomicAdd(source_counts + int64_t(pending_source) + 1, static_cast<AtomicCount>(pending_count));
     for (int shift = 16; shift; shift /= 2) {
-        minimum = min(minimum, __shfl_down_sync(0xffffffff, minimum, shift));
-        maximum = max(maximum, __shfl_down_sync(0xffffffff, maximum, shift));
-        unsorted |= __shfl_down_sync(0xffffffff, unsorted, shift);
+        if (validate) {
+            minimum = min(minimum, __shfl_down_sync(0xffffffff, minimum, shift));
+            maximum = max(maximum, __shfl_down_sync(0xffffffff, maximum, shift));
+            unsorted |= __shfl_down_sync(0xffffffff, unsorted, shift);
+        }
         src_bits_or |= __shfl_down_sync(0xffffffff, src_bits_or, shift);
         src_bits_and &= __shfl_down_sync(0xffffffff, src_bits_and, shift);
     }
@@ -265,22 +271,27 @@ __global__ void __launch_bounds__(256, 2) make_graph_kernel(
         src_bits_and = lane < 8 ? storage.bounds.src_bits_and[lane] : ~0u;
         unsorted = lane < 8 ? storage.bounds.unsorted[lane] : 0;
         for (int distance = 16; distance; distance /= 2) {
-            minimum = min(minimum, __shfl_down_sync(0xffffffff, minimum, distance));
-            maximum = max(maximum, __shfl_down_sync(0xffffffff, maximum, distance));
+            if (validate) {
+                minimum = min(minimum, __shfl_down_sync(0xffffffff, minimum, distance));
+                maximum = max(maximum, __shfl_down_sync(0xffffffff, maximum, distance));
+                unsorted |= __shfl_down_sync(0xffffffff, unsorted, distance);
+            }
             src_bits_or |= __shfl_down_sync(0xffffffff, src_bits_or, distance);
             src_bits_and &= __shfl_down_sync(0xffffffff, src_bits_and, distance);
-            unsorted |= __shfl_down_sync(0xffffffff, unsorted, distance);
         }
         if (!lane) {
-            atomicMin(reinterpret_cast<long long*>(&graph.status->min_index), static_cast<long long>(minimum));
-            atomicMax(reinterpret_cast<long long*>(&graph.status->max_index), static_cast<long long>(maximum));
-            if (unsorted) atomicOr(reinterpret_cast<unsigned long long*>(&graph.status->unsorted), 1ULL);
+            if (validate) {
+                atomicMin(reinterpret_cast<long long*>(&graph.status->min_index), static_cast<long long>(minimum));
+                atomicMax(reinterpret_cast<long long*>(&graph.status->max_index), static_cast<long long>(maximum));
+                if (unsorted) atomicOr(reinterpret_cast<unsigned long long*>(&graph.status->unsorted), 1ULL);
+            }
             atomicOr(&graph.status->src_bits_or, src_bits_or);
             atomicAnd(&graph.status->src_bits_and, src_bits_and);
         }
     }
     grid.sync();
-    if (graph.status->min_index < 0 || graph.status->max_index >= num_nodes || graph.status->unsorted) return;
+    if (validate && (graph.status->min_index < 0 || graph.status->max_index >= num_nodes || graph.status->unsorted))
+        return;
 
     // Scan CSR and source-segment offsets.
     for (int tile = blockIdx.x; tile < node_tiles; tile += gridDim.x) {
@@ -288,6 +299,8 @@ __global__ void __launch_bounds__(256, 2) make_graph_kernel(
         const int64_t source = node < num_nodes ? graph.src_rowptr[node + 1] : 0;
         const int64_t destination = node < num_nodes ? graph.dst_rowptr[node + 1] : 0;
         const int64_t destination_degree = destination ? destination - destination_begin[node] : 0;
+        if (node < num_nodes && destination_degree > forward_split_edges)
+            atomicAdd(reinterpret_cast<unsigned long long*>(&graph.status->forward_split_nodes), 1ULL);
         const int64_t pieces = node < num_nodes ? max(int64_t(1), (source + segment_size - 1) / segment_size) : 0;
         Prefix prefix, total;
         Scan(storage.scan).InclusiveScan(
@@ -635,25 +648,28 @@ __global__ void __launch_bounds__(256, 2) make_graph_kernel(
 }
 
 template <typename Offset>
+__global__ void make_empty_graph_kernel(int64_t num_nodes, GraphBuffers<Offset> graph) {
+    const int64_t thread = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+    for (int64_t node = thread; node <= num_nodes; node += stride) {
+        graph.src_rowptr[node] = graph.dst_rowptr[node] = 0;
+        graph.segment_rowptr[node] = static_cast<Offset>(node);
+        if (node < num_nodes) {
+            graph.node_order[node] = graph.source_node_order[node] =
+                graph.segment_nodes[node] = static_cast<int32_t>(node);
+            graph.segment_order[node] = static_cast<Offset>(node);
+            graph.segment_begin[node] = graph.segment_end[node] = 0;
+        }
+    }
+    if (thread < 3) graph.node_tiers[thread] = static_cast<int32_t>(num_nodes);
+}
+
+template <typename Offset>
 std::vector<at::Tensor> fused_graph_tables(
-    const at::Tensor& src, const at::Tensor& dst, int64_t num_nodes, int segment_size) {
+    const at::Tensor& src, const at::Tensor& dst, int64_t num_nodes, int segment_size, int forward_split_edges,
+    bool validate) {
     int64_t num_edges = src.numel();
-    const int node_bits = num_nodes > 1 ? 64 - __builtin_clzll(num_nodes - 1) : 1;
-    const int radix_passes = (node_bits + max_radix_bits - 1) / max_radix_bits;
-    int radix_bits = (node_bits + radix_passes - 1) / radix_passes;
-    const int radix_bins = 1 << radix_bits;
-    const int radix_counts = ((32 + radix_bits - 1) / radix_bits) * radix_bins;
-    const auto* properties = at::cuda::getDeviceProperties(src.get_device());
-    static const int workers_per_sm = [] {
-        int active = 0;
-        C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, make_graph_kernel<Offset>, 256, 0));
-        return std::max(1, std::min(2, active));
-    }();
-    const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(
-        int64_t(properties->multiProcessorCount) * workers_per_sm,
-        (std::max(num_nodes, num_edges) + 255) / 256)));
     const int64_t segment_capacity = num_nodes + num_edges / segment_size;
-    const int64_t node_tiles = (num_nodes + 255) / 256;
     const auto integer = src.options().dtype(at::kInt);
     const auto wide = src.options().dtype(at::kLong);
     const auto offsets = src.options().dtype(sizeof(Offset) == 4 ? at::kInt : at::kLong);
@@ -671,6 +687,54 @@ std::vector<at::Tensor> fused_graph_tables(
     auto segment_end = at::empty({segment_capacity}, offsets);
     auto segment_rowptr = at::empty({num_nodes + 1}, offsets);
     auto segment_order = at::empty({segment_capacity}, offsets);
+    GraphBuffers<Offset> graph{};
+    graph.src = src_out.data_ptr<int32_t>();
+    graph.dst = dst_out.data_ptr<int32_t>();
+    graph.src_rowptr = src_rowptr.data_ptr<Offset>();
+    graph.dst_rowptr = dst_rowptr.data_ptr<Offset>();
+    graph.edge_ids_by_src = edge_ids_by_src.data_ptr<Offset>();
+    graph.edge_ids_by_dst = edge_ids_by_dst.data_ptr<Offset>();
+    graph.node_order = node_order.data_ptr<int32_t>();
+    graph.source_node_order = source_node_order.data_ptr<int32_t>();
+    graph.node_tiers = node_tiers.data_ptr<int32_t>();
+    graph.segment_nodes = segment_nodes.data_ptr<int32_t>();
+    graph.segment_begin = segment_begin.data_ptr<Offset>();
+    graph.segment_end = segment_end.data_ptr<Offset>();
+    graph.segment_rowptr = segment_rowptr.data_ptr<Offset>();
+    graph.segment_order = segment_order.data_ptr<Offset>();
+    auto finish = [&](int64_t num_segments, int64_t max_degree, int64_t split_nodes) {
+        auto forward_metadata = at::empty({2}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+        forward_metadata.data_ptr<int64_t>()[0] = max_degree;
+        forward_metadata.data_ptr<int64_t>()[1] = split_nodes;
+        return std::vector<at::Tensor>{
+            src_out, dst_out, src_rowptr, dst_rowptr, edge_ids_by_src, edge_ids_by_dst,
+            node_order, source_node_order, node_tiers,
+            segment_nodes.narrow(0, 0, num_segments), segment_begin.narrow(0, 0, num_segments),
+            segment_end.narrow(0, 0, num_segments), segment_rowptr,
+            segment_order.narrow(0, 0, num_segments), forward_metadata};
+    };
+    const auto stream = at::cuda::getCurrentCUDAStream(src.get_device());
+    if (!num_edges) {
+        const int blocks = int(std::min<int64_t>((num_nodes + 256) / 256, 4096));
+        make_empty_graph_kernel<<<blocks, 256, 0, stream>>>(num_nodes, graph);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return finish(num_nodes, 0, 0);
+    }
+    const int node_bits = num_nodes > 1 ? 64 - __builtin_clzll(num_nodes - 1) : 1;
+    const int radix_passes = (node_bits + max_radix_bits - 1) / max_radix_bits;
+    int radix_bits = (node_bits + radix_passes - 1) / radix_passes;
+    const int radix_bins = 1 << radix_bits;
+    const int radix_counts = ((32 + radix_bits - 1) / radix_bits) * radix_bins;
+    const auto* properties = at::cuda::getDeviceProperties(src.get_device());
+    static const int workers_per_sm = [] {
+        int active = 0;
+        C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, make_graph_kernel<Offset>, 256, 0));
+        return std::max(1, std::min(2, active));
+    }();
+    const int blocks = static_cast<int>(std::max<int64_t>(1, std::min<int64_t>(
+        int64_t(properties->multiProcessorCount) * workers_per_sm,
+        (std::max(num_nodes, num_edges) + 255) / 256)));
+    const int64_t node_tiles = (num_nodes + 255) / 256;
     const int64_t histogram_slots = (2 * node_tiles + (segment_capacity + 255) / 256) * 256;
     const int64_t order_scratch_words = ((segment_capacity + histogram_slots + 768) * sizeof(Offset) + 7) / 8;
     cub::ScanTileState<GraphPrefix<Offset>> csr_scan_state;
@@ -709,21 +773,6 @@ std::vector<at::Tensor> fused_graph_tables(
         : reinterpret_cast<Offset*>(scratch);
     void* edge_storage = reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(scratch) + 15) & ~uintptr_t(15));
     C10_CUDA_CHECK(radix_scan_state.Init(static_cast<int>(radix_bins * edge_tiles), edge_storage, edge_bytes));
-    GraphBuffers<Offset> graph{};
-    graph.src = src_out.data_ptr<int32_t>();
-    graph.dst = dst_out.data_ptr<int32_t>();
-    graph.src_rowptr = src_rowptr.data_ptr<Offset>();
-    graph.dst_rowptr = dst_rowptr.data_ptr<Offset>();
-    graph.edge_ids_by_src = edge_ids_by_src.data_ptr<Offset>();
-    graph.edge_ids_by_dst = edge_ids_by_dst.data_ptr<Offset>();
-    graph.node_order = node_order.data_ptr<int32_t>();
-    graph.source_node_order = source_node_order.data_ptr<int32_t>();
-    graph.node_tiers = node_tiers.data_ptr<int32_t>();
-    graph.segment_nodes = segment_nodes.data_ptr<int32_t>();
-    graph.segment_begin = segment_begin.data_ptr<Offset>();
-    graph.segment_end = segment_end.data_ptr<Offset>();
-    graph.segment_rowptr = segment_rowptr.data_ptr<Offset>();
-    graph.segment_order = segment_order.data_ptr<Offset>();
     graph.node_order_scratch = node_order_scratch;
     graph.source_order_scratch = node_order_scratch + num_nodes;
     graph.segment_order_scratch = segment_order_scratch;
@@ -738,16 +787,15 @@ std::vector<at::Tensor> fused_graph_tables(
     const void* dst_pointer = dst.const_data_ptr();
     bool src_wide = src.scalar_type() == at::kLong, dst_wide = dst.scalar_type() == at::kLong;
     int64_t src_stride = src.stride(0), dst_stride = dst.stride(0);
-    const auto stream = at::cuda::getCurrentCUDAStream(src.get_device());
     void* arguments[] = {&src_pointer, &dst_pointer, &src_wide, &dst_wide, &src_stride, &dst_stride,
-                         &num_nodes, &num_edges, &segment_size, &radix_bits, &graph};
+                         &num_nodes, &num_edges, &segment_size, &forward_split_edges, &radix_bits, &validate, &graph};
     C10_CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(make_graph_kernel<Offset>),
                                              dim3(blocks), dim3(256), arguments, 0, stream));
     auto cpu = status.to(at::kCPU);
     const auto* values = reinterpret_cast<const GraphStatus*>(cpu.data_ptr<int64_t>());
-    if (num_edges && values->min_index < 0)
+    if (values->min_index < 0)
         throw pybind11::value_error("graph indices must be nonnegative.");
-    if (num_edges && values->max_index >= num_nodes)
+    if (values->max_index >= num_nodes)
         throw pybind11::value_error("num_nodes=" + std::to_string(num_nodes) +
             " must be nonnegative and at least " +
             std::to_string(static_cast<unsigned long long>(values->max_index) + 1ULL) +
@@ -755,20 +803,16 @@ std::vector<at::Tensor> fused_graph_tables(
     if (values->unsorted)
         throw pybind11::value_error(
             "dst must be sorted in ascending order; src and edge data must follow the same order.");
-    const int64_t num_segments = values->num_segments;
-    return {src_out, dst_out, src_rowptr, dst_rowptr, edge_ids_by_src, edge_ids_by_dst,
-            node_order, source_node_order, node_tiers,
-            segment_nodes.narrow(0, 0, num_segments), segment_begin.narrow(0, 0, num_segments),
-            segment_end.narrow(0, 0, num_segments), segment_rowptr,
-            segment_order.narrow(0, 0, num_segments)};
+    return finish(values->num_segments, values->max_dst_degree, values->forward_split_nodes);
 }
 
 std::vector<at::Tensor> make_graph_tables(
     const at::Tensor& src, const at::Tensor& dst,
-    int64_t num_nodes, int offset_bits, int segment_size) {
+    int64_t num_nodes, int offset_bits, int segment_size, int forward_split_edges, bool validate) {
     const c10::cuda::CUDAGuard guard(src.device());
-    if (offset_bits == 32) return fused_graph_tables<int32_t>(src, dst, num_nodes, segment_size);
-    return fused_graph_tables<int64_t>(src, dst, num_nodes, segment_size);
+    if (offset_bits == 32)
+        return fused_graph_tables<int32_t>(src, dst, num_nodes, segment_size, forward_split_edges, validate);
+    return fused_graph_tables<int64_t>(src, dst, num_nodes, segment_size, forward_split_edges, validate);
 }
 
 __global__ void initialize_bounds(int64_t* bounds) {
