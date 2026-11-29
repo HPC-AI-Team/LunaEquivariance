@@ -16,6 +16,8 @@ from .utils import (
     flat_coverage,
     group_source_input_paths,
     output_gradient_load,
+    FORWARD_SPLIT_EDGES,
+    split_destination_row,
 )
 
 
@@ -102,6 +104,7 @@ def make_uvu_conv_triple_bwd_source_edge_source(
     with_l0: bool = False,
     with_env: bool = False,
     need_grad_env: bool = True,
+    split_destination: bool = False,
 ) -> tuple[str, int, int]:
     """Generate the source/edge gradient schedule used by small programs."""
     need_grad_env = with_env and need_grad_env
@@ -894,10 +897,21 @@ dry{j} {op} ((sx{i} * w + x{i} * sw_value) * {q} + x{i} * w * {qs});""".format(
                         f"atomicAdd(dgo + {output_address}, {output_value});"
                     )
                 else:
+                    if split_destination:
+                        output_lines.append(f"if (split_node) atomicAdd(dgo + {output_address}, {output_value}); else")
                     output_lines.append(f"dgo[{output_address}] = {output_value};")
         output_lines.extend(["break;", "}"])
         output_cases.append("\n".join(output_lines))
     hgo_cases = "\n".join(output_cases)
+    if split_destination:
+        hgo_cases = hgo_cases.replace(
+            "const Index begin = rowptr[t];",
+            f"const Index begin = rowptr[t] + Index(edge_part) * {FORWARD_SPLIT_EDGES};",
+        ).replace(
+            "const Index end = rowptr[t + 1];",
+            f"const Index end = split_node ? min(rowptr[t + 1], begin + {FORWARD_SPLIT_EDGES}) : rowptr[t + 1];\n"
+            "    if (begin >= end && edge_part) break;",
+        )
     max_group_channels = max(
         next(iter({int(spec["channels"]) for _, spec in group_specs}))
         for _, group_specs in groups
@@ -1074,13 +1088,13 @@ __global__ void lunatp_uvuconv_triple_bwd_dgrad_out_dst_rows_fp32(
     const float *__restrict__ rx, const float *__restrict__ ry, const float *__restrict__ rw,
     const float *__restrict__ sx, const float *__restrict__ sy, const float *__restrict__ sw,
     const int32_t *__restrict__ src, const EdgeIndex *__restrict__ rowptr, const int32_t *__restrict__ node_order,
-    float *__restrict__ dgo, int64_t num_nodes) {{
+    float *__restrict__ dgo, int64_t num_nodes{split_parameters}) {{
     const Index task = blockIdx.x;
     const int group = task / static_cast<int>(num_nodes);
     const int rank = task - Index(group) * num_nodes;
     if (group >= GEN_NUM_GROUPS)
         return;
-    const int t = node_order[rank];
+    {destination_row}
     const int u = blockIdx.y * blockDim.x + threadIdx.x;
     switch (group) {{
 {hgo_cases}
@@ -1129,7 +1143,7 @@ void run_uvu_conv_triple_bwd(TripleBackwardStreams &state, torch::Tensor x, torc
     torch::Tensor dx, torch::Tensor dx_partial, torch::Tensor dy, torch::Tensor dy_partial,
     torch::Tensor dw, torch::Tensor dgo, torch::Tensor drx, torch::Tensor drx_partial,
     torch::Tensor dry, torch::Tensor dry_partial, torch::Tensor drw, int64_t num_nodes,
-    int64_t num_edges, int64_t num_segments) {{
+    int64_t num_edges, int64_t num_segments{split_parameters}) {{
     const int device = x.get_device();
     cudaStream_t current = at::cuda::getCurrentCUDAStream(device);
 """
@@ -1140,10 +1154,10 @@ void run_uvu_conv_triple_bwd(TripleBackwardStreams &state, torch::Tensor x, torc
         cudaStreamWaitEvent(state.streams[task].stream(), state.start, 0);
     {launches}
     lunatp_uvuconv_triple_bwd_dgrad_out_dst_rows_fp32<<<
-        dim3(static_cast<unsigned int>(num_nodes *GEN_NUM_GROUPS), GEN_DGRAD_OUT_TILES), {hgo_threads}, 0, current>>>(
+        dim3(static_cast<unsigned int>({destination_nodes} *GEN_NUM_GROUPS), GEN_DGRAD_OUT_TILES), {hgo_threads}, 0, current>>>(
         x.data_ptr<float>(), y.data_ptr<float>(), weight.data_ptr<float>(), rx.data_ptr<float>(), ry.data_ptr<float>(),
         rw.data_ptr<float>(), sx.data_ptr<float>(), sy.data_ptr<float>(), sw.data_ptr<float>(), src.data_ptr<int32_t>(),
-        rowptr.data_ptr<EdgeIndex>(), node_order.data_ptr<int32_t>(), dgo.data_ptr<float>(), num_nodes);
+        rowptr.data_ptr<EdgeIndex>(), node_order.data_ptr<int32_t>(), dgo.data_ptr<float>(), {destination_nodes}{split_arguments});
     for (int task = 0; task < GEN_NUM_SOURCE_TASKS; ++task)
         cudaStreamWaitEvent(current, state.done[task], 0);
     constexpr int threads = 256;
@@ -1174,6 +1188,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {{
             hgo_cases=textwrap.indent(hgo_cases, '        '),
             launches=textwrap.indent("".join(launches), "    "),
             hgo_threads=hgo_threads,
+            split_parameters=", int64_t split_nodes, int split_shift" if split_destination else "",
+            split_arguments=", split_nodes, split_shift" if split_destination else "",
+            destination_nodes="(num_nodes + split_nodes * ((int64_t(1) << split_shift) - 1))" if split_destination else "num_nodes",
+            destination_row=split_destination_row("rank").replace("\n", "\n    ") if split_destination else "const int t = node_order[rank];",
         )
     )
     parameters = (
@@ -3404,6 +3422,25 @@ def run(
     source_segments = graph.source_segments
     uniform_channels = op.uniform_channels
 
+    split_destination = (
+        graph.split_nodes and graph.max_in_degree > 3 * FORWARD_SPLIT_EDGES
+        and graph.max_in_degree * x.shape[0] > 2 * src.numel()
+        and x.dtype == torch.float32 and env is None and gl0 is None
+    )
+    if split_destination:
+        supported = getattr(op, "_triple_destination_split_supported", None)
+        if supported is None:
+            supported = sum(d1 for (_, d1), _ in group_source_input_paths(op.generated_specs)) <= UVU_CONV_TRIPLE_BWD_SOURCE_COMPONENT_LIMIT
+            op._triple_destination_split_supported = supported
+        split_destination = supported
+    split_args = ()
+    if split_destination:
+        shift = (((graph.max_in_degree + FORWARD_SPLIT_EDGES - 1) // FORWARD_SPLIT_EDGES) - 1).bit_length()
+        if (x.shape[0] + graph.split_nodes * ((1 << shift) - 1)) * len(op.generated_specs) < 1 << 31:
+            split_args = (graph.split_nodes, shift)
+        else:
+            split_destination = False
+
     if src.numel() == 0:
         values = (x, y, weight, grad_out)
         if need_grad_env:
@@ -3422,6 +3459,8 @@ def run(
             cache_name += "_env"
         if env is not None and not need_grad_env:
             cache_name += "_fixed"
+        if split_destination:
+            cache_name += "_split"
         extension = getattr(op, cache_name, None)
         if extension is None:
             specs = [dict(spec) for spec in op.generated_specs]
@@ -3435,6 +3474,7 @@ def run(
                         out_dim=op.out_dim,
                         weight_numel=op.weight_numel,
                         scalar_bytes=x.element_size(),
+                        split_destination=split_destination,
                         with_l0=grad_l0 is not None,
                         with_env=env is not None,
                         need_grad_env=need_grad_env,
@@ -3506,7 +3546,7 @@ def run(
         dx = torch.empty_like(x)
         dy = torch.empty_like(y)
         dw = torch.empty_like(weight)
-        dgo = (torch.zeros_like if op._triple_bwd_dgo_need_zero else torch.empty_like)(
+        dgo = (torch.zeros_like if op._triple_bwd_dgo_need_zero or split_destination else torch.empty_like)(
             grad_out
         )
         drx = torch.empty_like(x)
@@ -3585,6 +3625,7 @@ def run(
             num_nodes,
             num_edges,
             num_segments,
+            *split_args,
             grad_l0,
             sl0,
             dl0,

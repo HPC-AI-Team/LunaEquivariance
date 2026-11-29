@@ -33,6 +33,14 @@ class UvuConvGraphTables:
     node_order: torch.Tensor | None
     source_segments: SourceSegmentTables | None
     node_tiers: torch.Tensor | None = None
+    max_in_degree: int = 0
+    split_nodes: int = 0
+
+
+torch.export.register_dataclass(
+    SourceSegmentTables,
+    serialized_type_name="LunaEquivariance.lunatp.uvu_conv.graph.SourceSegmentTables",
+)
 
 
 def make_source_segments(src_rowptr):

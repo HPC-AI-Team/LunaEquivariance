@@ -184,7 +184,6 @@ def lunatp_uuu_conv_func(
         op = select_indexing(op, x.shape[0], edge_attr.shape[0])
     if op.index_bits == 64:
         graph = get_graph_with_int64_offsets(graph, cache=not is_compiling())
-    graph_tables = graph._tables[("uuu", op.index_bits)]
     num_edges = edge_attr.shape[0]
     if weight is None and op.weight_numel == 0:
         weight = x.new_empty((num_edges, 0))
@@ -210,6 +209,7 @@ def lunatp_uuu_conv_func(
         if return_l0_feat:
             return result, l0_feat
         return result
+    graph_tables = graph._tables[("uuu", op.index_bits)]
     if not torch.is_grad_enabled() or not (
         x.requires_grad
         or edge_attr.requires_grad

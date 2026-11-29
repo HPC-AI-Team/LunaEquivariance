@@ -20,8 +20,11 @@ from .kernels.triple_backward import run as run_triple_backward
 def conv_forward(x, y, w, env, tables, num_nodes, return_l0, config: str):
     op = compiled_operator(config)
     graph = UvuConvGraphTables(*tables[:7], SourceSegmentTables(*tables[7:12]), node_tiers=tables[12])
+    metadata = tables[13] if len(tables) > 13 else None
+    max_degree, split_nodes = metadata.tolist() if metadata is not None else (0, 0)
     result = run_forward(op, x, y, w, graph.src, graph.dst_rowptr, graph.node_order,
-                         env, return_l0, node_tiers=graph.node_tiers)
+                         env, return_l0, node_tiers=graph.node_tiers,
+                         max_degree=max_degree, split_nodes=split_nodes)
     return result if return_l0 else (result, None)
 
 
@@ -51,7 +54,10 @@ def conv_backward_fake(x, y, w, env, g, gl0, tables, num_nodes, needs, config: s
     schema="(Tensor x, Tensor y, Tensor w, Tensor? env, Tensor g, Tensor? gl0, Tensor rx, Tensor ry, Tensor rw, Tensor? re, Tensor?[] tables, SymInt num_nodes, bool[] needs, str config) -> (Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)")
 def conv_double_backward(x, y, w, env, g, gl0, rx, ry, rw, re, tables, num_nodes, needs, config: str):
     op = compiled_operator(config)
-    graph = UvuConvGraphTables(*tables[:7], SourceSegmentTables(*tables[7:12]), node_tiers=tables[12])
+    metadata = tables[13] if len(tables) > 13 else None
+    max_degree, split_nodes = metadata.tolist() if metadata is not None else (0, 0)
+    graph = UvuConvGraphTables(*tables[:7], SourceSegmentTables(*tables[7:12]), node_tiers=tables[12],
+                              max_in_degree=max_degree, split_nodes=split_nodes)
     result = run_double_backward(op, x, y, w, g, rx, ry, rw, graph, env, re, gl0, need_grad_env=needs[3])
     hx, hy, hw, hg = result[:4]
     he = result[4] if needs[3] else None
@@ -69,7 +75,10 @@ def conv_double_backward_fake(x, y, w, env, g, gl0, rx, ry, rw, re, tables, num_
     schema="(Tensor x, Tensor y, Tensor w, Tensor? env, Tensor g, Tensor? gl0, Tensor rx, Tensor ry, Tensor rw, Tensor? re, Tensor sx, Tensor sy, Tensor sw, Tensor sg, Tensor? se, Tensor? sl0, Tensor?[] tables, SymInt num_nodes, bool[] needs, str config) -> (Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)")
 def conv_triple_backward(x, y, w, env, g, gl0, rx, ry, rw, re, sx, sy, sw, sg, se, sl0, tables, num_nodes, needs, config: str):
     op = compiled_operator(config)
-    graph = UvuConvGraphTables(*tables[:7], SourceSegmentTables(*tables[7:12]), node_tiers=tables[12])
+    metadata = tables[13] if len(tables) > 13 else None
+    max_degree, split_nodes = metadata.tolist() if metadata is not None else (0, 0)
+    graph = UvuConvGraphTables(*tables[:7], SourceSegmentTables(*tables[7:12]), node_tiers=tables[12],
+                              max_in_degree=max_degree, split_nodes=split_nodes)
     result = run_triple_backward(op, x, y, w, g, rx, ry, rw, sx, sy, sw, sg, graph, env, re, gl0,
                                  se, sl0, need_grad_env=needs[3])
     dx, dy, dw, dg = result[:4]
@@ -173,7 +182,6 @@ def lunatp_uvu_conv_func(
         op = select_indexing(op, x.shape[0], edge_attr.shape[0])
     if op.index_bits == 64:
         graph = get_graph_with_int64_offsets(graph, cache=not is_compiling())
-    graph_tables = graph._tables[("uvu", op.index_bits)]
     x = x.contiguous()
     edge_attr = edge_attr.contiguous()
     weight = weight.contiguous()
@@ -189,6 +197,7 @@ def lunatp_uvu_conv_func(
             graph.node_order,
             segments.nodes, segments.begin, segments.end, segments.rowptr, segments.order,
             graph.node_tiers,
+            graph.forward_metadata,
         ]
         result, l0_feat = torch.ops.lunatp.uvu_conv_forward.default(
             x, edge_attr, weight, env, tables,
@@ -197,6 +206,7 @@ def lunatp_uvu_conv_func(
         if return_l0_feat:
             return result, l0_feat
         return result
+    graph_tables = graph._tables[("uvu", op.index_bits)]
     if env is None and not return_l0_feat:
         return UVUConvForward.apply(op, x, edge_attr, weight, graph_tables)
     return UVUConvForward.apply(
@@ -223,6 +233,7 @@ class UVUConvForward(torch.autograd.Function):
                 graph.dst_rowptr,
                 graph.node_order,
                 node_tiers=graph.node_tiers,
+                max_degree=graph.max_in_degree, split_nodes=graph.split_nodes,
             )
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(x, y, w, env)
@@ -237,6 +248,7 @@ class UVUConvForward(torch.autograd.Function):
             env,
             return_l0,
             node_tiers=graph.node_tiers,
+            max_degree=graph.max_in_degree, split_nodes=graph.split_nodes,
         )
 
     @staticmethod

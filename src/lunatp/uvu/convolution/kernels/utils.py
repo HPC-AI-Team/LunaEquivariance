@@ -18,6 +18,18 @@ UVU_CONV_NEIGHBOR_TASK_LIMIT = 16
 UVU_CONV_TRIPLE_BWD_SOURCE_COMPONENT_LIMIT = 64
 UVU_CONV_L0_STREAM_STORE_THRESHOLD = 1024
 _SOURCE_SEGMENT_EDGES = 32
+FORWARD_SPLIT_EDGES = 64
+FORWARD_SPLIT_THRESHOLD = 2 * FORWARD_SPLIT_EDGES
+
+
+def split_destination_row(rank):
+    """Decode bounded neighbor tasks in the existing degree-sorted order."""
+    return f"""const Index split_parts = Index(1) << split_shift;
+const bool split_node = {rank} < split_nodes * split_parts;
+const Index original_rank = split_node ? {rank} >> split_shift
+    : {rank} - split_nodes * (split_parts - 1);
+const int t = node_order[original_rank];
+const int edge_part = split_node ? {rank} & (split_parts - 1) : 0;"""
 
 
 def build_uvu_conv_metadata(tp, coefficient_dtype):
@@ -119,8 +131,6 @@ def build_uvu_conv_metadata(tp, coefficient_dtype):
     return meta
 
 def configure_uvu_conv(op, meta, dtype, index_bits):
-    from .forward import load_forward
-
     op.meta = dict(meta)
     configure_indexing(op, op.meta, "uvu_conv", index_bits)
     op.compute_dtype = dtype
@@ -154,7 +164,6 @@ def configure_uvu_conv(op, meta, dtype, index_bits):
         len({int(spec["channels"]) for spec in op.generated_specs}) == 1
     )
     op.forward_degree_tiers = dtype == torch.float64 or op.max_channels > 128
-    op.fwd_ext = load_forward(op)
     op._forward_extensions = {}
 
 

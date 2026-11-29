@@ -10,6 +10,7 @@ from .utils import (
     UVU_CONV_FWD_TILE_TABLE_LIMIT,
     UVU_CONV_L0_STREAM_STORE_THRESHOLD,
     UVU_CONV_NEIGHBOR_TASK_LIMIT,
+    FORWARD_SPLIT_EDGES,
 )
 from .....utils.precision import float_literal, cuda_source_to_fp64
 from .....utils.extension import load_tp_extension
@@ -126,6 +127,7 @@ def make_uvu_conv_fwd_source(
     resident_threads: int = 1024,
     task_warps: int | None = None,
     degree_tiers: bool = False,
+    split_edges: bool = False,
 ) -> str:
     if split_edge_chunk <= 0:
         raise ValueError("split edge chunk must be positive")
@@ -202,6 +204,7 @@ def make_uvu_conv_fwd_source(
         if (
             not node_major
             and not degree_tiers
+            and not split_edges
             and all(tiles == (task_warps or warps) for tiles in group_tiles)
         ):
             ordered_task_prologue = r"""const int warp_id = threadIdx.x >> 5;
@@ -282,6 +285,35 @@ if (task_id >= num_tasks)
 int group, t, channel_base;
 {
 """ + "\n".join(decode) + "\n    }"
+        if split_edges:
+            task_index = r"""int64_t task_id = int64_t(blockIdx.x) * GEN_FORWARD_TASK_TEAMS + warp_id;
+if (task_id >= num_tasks) return;
+const Index split_parts = Index(1) << split_shift;
+num_nodes = num_tasks / GEN_NUM_FORWARD_EXECS;
+"""
+            ordered_task_prologue = ordered_task_prologue.replace(
+                "const Index task_id = Index(blockIdx.x) * GEN_FORWARD_TASK_TEAMS + warp_id;\n"
+                "if (task_id >= num_tasks)\n    return;\n", task_index,
+            )
+            ordered_task_prologue = ordered_task_prologue.replace(
+                "const Index end = node_tiers[tier];",
+                "const Index end = node_tiers[tier] + min(Index(node_tiers[tier]), Index(split_nodes)) * (split_parts - 1);",
+            ).replace("t = node_order[node_rank];", "t = node_rank;")
+            for tiles in group_tiles:
+                ordered_task_prologue = ordered_task_prologue.replace(
+                    f"t = node_order[node_begin + group_task / {tiles}];",
+                    f"t = node_begin + group_task / {tiles};",
+                )
+            ordered_task_prologue += r"""
+int edge_part = 0;
+const bool split_node = t < split_nodes * split_parts;
+if (split_node) {
+    edge_part = t & (split_parts - 1);
+    t = node_order[t >> split_shift];
+} else {
+    t = node_order[t - split_nodes * (split_parts - 1)];
+}
+"""
     for group_idx, (
         (x_offset, y_offset, d1, channels),
         group_specs,
@@ -345,7 +377,11 @@ int group, t, channel_base;
                 for path_idx, spec in group_specs:
                     for k in range(int(spec["d3"])):
                         lines.append(f"    float acc_p{path_idx}_{k} = 0.0f;")
-                if collaborative:
+                if split_edges and direct_task:
+                    lines.append("    const Index begin = rowptr[t] + Index(edge_part) * GEN_SPLIT_EDGE_CHUNK;")
+                    lines.append("    const Index end = split_node ? min(rowptr[t + 1], begin + GEN_SPLIT_EDGE_CHUNK) : rowptr[t + 1];")
+                    lines.append("    if (begin >= end && edge_part) return;")
+                elif collaborative:
                     lines.append("    const Index begin = rowptr[t] + edge_warp;")
                     lines.append("    const Index end = rowptr[t + 1];")
                 else:
@@ -922,6 +958,10 @@ int group, t, channel_base;
                                     f"    {indent}out[Index(t) * {out_dim} + {out_offset} + u * {d3} + {k}] = acc_p{path_idx}_{k};"
                                 )
                             elif store_mode == "stream":
+                                if split_edges and direct_task:
+                                    lines.append(
+                                        f"    {indent}if (split_node) atomicAdd(out + Index(t) * {out_dim} + {out_offset} + u * {d3} + {k}, acc_p{path_idx}_{k}); else"
+                                    )
                                 lines.append(
                                     f"    {indent}store_global_cs_f32(out + Index(t) * {out_dim} + {out_offset} + u * {d3} + {k}, acc_p{path_idx}_{k});"
                                 )
@@ -1064,7 +1104,7 @@ int group, t, channel_base;
     const float *__restrict__ x, const float *__restrict__ y, const float *__restrict__ weight,
     const float *__restrict__ env, {l0_kernel_parameter} const int32_t *__restrict__ src, const EdgeIndex *__restrict__ rowptr,
     const int32_t *__restrict__ node_order, const int32_t *__restrict__ node_tiers, float *__restrict__ out,
-    int64_t num_tasks, int64_t num_nodes) {{
+    int64_t num_tasks, int64_t num_nodes{split_kernel_parameters}) {{
 {ordered_task_prologue}
 
 {forward_cases}
@@ -1080,6 +1120,7 @@ int group, t, channel_base;
                 with_env=with_env,
                 return_l0=return_l0,
             ), '    '),
+            split_kernel_parameters=", int64_t split_nodes, int split_shift" if split_edges else "",
         )
     if use_direct_tasks and use_tile_table:
         entries = ", ".join(
@@ -1099,37 +1140,61 @@ int group, t, channel_base;
     elif use_direct_tasks:
         ordered_grid = "const dim3 grid(static_cast<unsigned int>((num_tasks + GEN_FORWARD_TASK_TEAMS - 1) / GEN_FORWARD_TASK_TEAMS));"
     split_kernel_source = ""
+    if split_edges:
+        split_kernel_source = r"""
+__global__ void zero_split_outputs(float* out, const int32_t* node_order, int64_t split_nodes) {{
+    for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < split_nodes * {out_dim}; i += int64_t(gridDim.x) * blockDim.x) {{
+        const int t = node_order[i / {out_dim}];
+        out[Index(t) * {out_dim} + i % {out_dim}] = 0.0f;
+    }}
+}}
+""".format(out_dim=out_dim)
     split_cache_config = ""
     split_host_source = ""
     split_binding = ""
     ordered_launch = r"""lunatp_uvuconv_fwd_ordered_kernel_fp32<<<grid, block, 0, stream>>>(
     x.data_ptr<float>(), y.data_ptr<float>(), weight.data_ptr<float>(), env_ptr, {l0_launch_argument} src.data_ptr<int32_t>(),
     rowptr.data_ptr<EdgeIndex>(), node_order.data_ptr<int32_t>(), {tier_argument} out.data_ptr<float>(), num_tasks,
-    num_nodes);"""
+    num_nodes{split_kernel_argument});"""
     ordered_launch = ordered_launch.format(
         l0_launch_argument=l0_launch_argument,
         tier_argument=(
             "" if use_collaborative_order else
             "        node_tiers ? node_tiers->data_ptr<int32_t>() : nullptr,\n"
         ),
+        split_kernel_argument=", split_nodes, split_shift" if split_edges else "",
     )
     ordered_cache_config = f"        cudaFuncSetCacheConfig(lunatp_uvuconv_fwd_ordered_kernel_fp32, {cache_preference});\n"
     ordered_host_source = r"""void run_uvu_conv_fwd_ordered(torch::Tensor x, torch::Tensor y, torch::Tensor weight, std::optional<torch::Tensor> env,
     std::optional<torch::Tensor> l0_feat, torch::Tensor src, torch::Tensor rowptr,
     torch::Tensor node_order, std::optional<torch::Tensor> node_tiers, torch::Tensor out,
-    int64_t num_nodes) {{
+    int64_t num_nodes{split_host_parameters}) {{
     const float *env_ptr = env && env->numel() ? env->data_ptr<float>() : nullptr;
-    const int64_t num_tasks = num_nodes * GEN_NUM_FORWARD_EXECS;
+{split_setup}    const int64_t num_tasks = {task_count};
     const dim3 block(GEN_FORWARD_TASK_WARPS * GEN_CHANNEL_CHUNK);
 {ordered_grid}
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    {l0_clear} configure_kernel_cache();
+{split_zero_launch}    {l0_clear} configure_kernel_cache();
 {ordered_launch}
 }}
 """.format(
         ordered_grid=textwrap.indent(ordered_grid, '    '),
         l0_clear=l0_clear,
         ordered_launch=textwrap.indent(ordered_launch, '    '),
+        split_zero_launch=(
+            f"    zero_split_outputs<<<std::min<int64_t>(4096, (split_nodes * {out_dim} + 255) / 256), 256, 0, stream>>>(out.data_ptr<float>(), node_order.data_ptr<int32_t>(), split_nodes);\n"
+            if split_edges else ""
+        ),
+        split_host_parameters=", int64_t split_nodes, int64_t max_degree" if split_edges else "",
+        split_setup=(
+            "    int split_shift = 0;\n    while ((int64_t(1) << split_shift) * GEN_SPLIT_EDGE_CHUNK < max_degree) ++split_shift;\n"
+            if split_edges else ""
+        ),
+        task_count=(
+            "(num_nodes + split_nodes * ((int64_t(1) << split_shift) - 1)) * GEN_NUM_FORWARD_EXECS"
+            if split_edges else "num_nodes * GEN_NUM_FORWARD_EXECS"
+        ),
     )
     ordered_binding = '        m.def("run_uvu_conv_fwd_ordered", &run_uvu_conv_fwd_ordered, "LunaTP var CSR CGTP ordered forward (CUDA)");\n'
     return r"""
@@ -1246,10 +1311,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     )
 
 
-def load_forward(op, *, return_l0=False, with_env=False):
+def load_forward(op, *, return_l0=False, with_env=False, split_edges=False):
     forward_uniform_channels = (
         len({int(spec["channels"]) for spec in op.generated_specs}) == 1
     )
+    if split_edges:
+        groups = group_forward_paths(op.generated_specs, axis="x", live_output_cap=UVU_CONV_FWD_LIVE_OUTPUT_LIMIT)
+        tasks = sum((int(key[3]) + UVU_CONV_CHANNEL_CHUNK - 1) // UVU_CONV_CHANNEL_CHUNK for key, _ in groups)
+        if not UVU_CONV_NEIGHBOR_TASK_LIMIT < tasks <= UVU_CONV_FWD_TILE_TABLE_LIMIT:
+            return None
+        op._forward_split_tasks = tasks
     forward_source = make_uvu_conv_fwd_source(
         op.generated_specs,
         in1_dim=op.in1_dim,
@@ -1274,9 +1345,13 @@ def load_forward(op, *, return_l0=False, with_env=False):
         weight_index_type="WeightIndex",
         resident_threads=640 if op.compute_dtype == torch.float64 else 1024,
         degree_tiers=op.forward_degree_tiers,
+        split_edges=split_edges,
+        split_edge_chunk=FORWARD_SPLIT_EDGES if split_edges else 40,
     )
     forward_name_prefix = "lunatp_uvu_conv_fwd"
     forward_name_prefix += "_fp64" if op.compute_dtype == torch.float64 else "_fp32"
+    if split_edges:
+        forward_name_prefix += f"_split{FORWARD_SPLIT_EDGES}"
     plain_ext = load_tp_extension(
         forward_name_prefix,
         cuda_source_to_fp64(forward_source)
@@ -1300,7 +1375,24 @@ def run(
     return_l0: bool = False,
     *,
     node_tiers: torch.Tensor | None = None,
+    max_degree: int = 0,
+    split_nodes: int = 0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    split_ext = None
+    if (
+        split_nodes and max_degree > max(
+            3 * FORWARD_SPLIT_EDGES, 2 * y.shape[0] // max(1, x_node.shape[0])
+        )
+        and op.compute_dtype == torch.float32 and env is None and not return_l0
+    ):
+        key = ("split", FORWARD_SPLIT_EDGES)
+        if key not in op._forward_extensions:
+            op._forward_extensions[key] = load_forward(op, split_edges=True)
+        split_ext = op._forward_extensions[key]
+        if split_ext is not None:
+            parts = 1 << (((max_degree + FORWARD_SPLIT_EDGES - 1) // FORWARD_SPLIT_EDGES - 1).bit_length())
+            if (x_node.shape[0] + split_nodes * (parts - 1)) * op._forward_split_tasks >= 1 << 31:
+                split_ext = None
     out = torch.empty(
         (x_node.shape[0], op.out_dim),
         device=x_node.device,
@@ -1316,17 +1408,18 @@ def run(
         out.zero_()
         return result
 
-    with_l0 = return_l0 and op.l0_dim > 0
-    ext = op.fwd_ext
-    if env is not None or with_l0:
-        key = (env is not None, with_l0)
-        ext = op._forward_extensions.get(key)
-        if ext is None:
-            ext = load_forward(
-                op, return_l0=key[1], with_env=key[0],
-            )
-            op._forward_extensions[key] = ext
+    if split_ext is not None:
+        split_ext.run_uvu_conv_fwd_ordered(
+            x_node, y, weight, env, l0, src, dst_rowptr, node_order, node_tiers,
+            out, x_node.shape[0], split_nodes, max_degree,
+        )
+        return result
 
+    key = (env is not None, return_l0 and op.l0_dim > 0)
+    ext = op._forward_extensions.get(key)
+    if ext is None:
+        ext = load_forward(op, with_env=key[0], return_l0=key[1])
+        op._forward_extensions[key] = ext
     ext.run_uvu_conv_fwd_ordered(
         x_node,
         y,
