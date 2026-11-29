@@ -9,9 +9,9 @@ import torch
 
 from ..utils.extension import get_cuda_arch
 from .utils.graph import get_topology_kernel
-from .uuu_conv.kernels.utils import UuuConvGraphTables
-from .uvu_conv.kernels.utils import _SOURCE_SEGMENT_EDGES
-from .uvu_conv.graph import UvuConvGraphTables, SourceSegmentTables, make_source_segments
+from .uuu.convolution.kernels.utils import UuuConvGraphTables
+from .uvu.convolution.kernels.utils import _SOURCE_SEGMENT_EDGES
+from .uvu.convolution.graph import UvuConvGraphTables, SourceSegmentTables, make_source_segments
 
 
 @dataclass(frozen=True)

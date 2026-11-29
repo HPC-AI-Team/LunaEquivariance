@@ -15,18 +15,18 @@ from ..utils.operator_config import encode_config
 from .utils.layout import (
     Instruction, TensorProductPaths, configure_indexing, prepare_indexing, compiled_config,
 )
-from .uuu.interface import lunatp_uuu_func
-from .uuu.kernels.utils import build_uuu_metadata
-from .uuu_conv.interface import lunatp_uuu_conv_func
-from .uuu_conv.kernels.utils import build_uuu_conv_metadata, configure_uuu_conv
-from .uvu.interface import lunatp_uvu_func
-from .uvu.kernels.utils import build_uvu_metadata
-from .uvu_conv.interface import lunatp_uvu_conv_func
-from .uvu_conv.kernels.utils import build_uvu_conv_metadata, configure_uvu_conv
-from .uvw.interface import lunatp_uvw_func
-from .uvw.kernels.utils import build_uvw_metadata
-from .uvw_conv.interface import lunatp_uvw_conv_func
-from .uvw_conv.kernels.utils import (
+from .uuu.tensor_product.ops import lunatp_uuu_func
+from .uuu.tensor_product.kernels.utils import build_uuu_metadata
+from .uuu.convolution.ops import lunatp_uuu_conv_func
+from .uuu.convolution.kernels.utils import build_uuu_conv_metadata, configure_uuu_conv
+from .uvu.tensor_product.ops import lunatp_uvu_func
+from .uvu.tensor_product.kernels.utils import build_uvu_metadata
+from .uvu.convolution.ops import lunatp_uvu_conv_func
+from .uvu.convolution.kernels.utils import build_uvu_conv_metadata, configure_uvu_conv
+from .uvw.tensor_product.ops import lunatp_uvw_func
+from .uvw.tensor_product.kernels.utils import build_uvw_metadata
+from .uvw.convolution.ops import lunatp_uvw_conv_func
+from .uvw.convolution.kernels.utils import (
     FORWARD_SPLIT_CHANNELS, BACKWARD_NEIGHBOR_SPLITS,
     NODE_NEIGHBOR_SPLITS, reset_launch_caches, get_uvw_conv_backward_grid_tasks,
     get_uvw_conv_tr_grid_tasks,

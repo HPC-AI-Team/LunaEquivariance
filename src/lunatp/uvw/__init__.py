@@ -1,3 +1,1 @@
-"""Internal UVW implementation; use TensorProduct."""
-
-__all__: list[str] = []
+"""UVW tensor-product and convolution implementations."""
