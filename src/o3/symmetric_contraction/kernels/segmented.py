@@ -21,7 +21,7 @@ from .cg_emit import (
     weight_projection_kernel,
 )
 from .utils import (
-    CUDA_COMPONENT, DEFAULT_BLOCK_SHARED_BYTES, HOT_PAIR_MIN_SLICES, PACK_FEATURES, PROJECTED_GRID_MIN_SLICES,
+    CUDA_COMPONENT, CUDA_STREAM_EVENT, DEFAULT_BLOCK_SHARED_BYTES, HOT_PAIR_MIN_SLICES, PACK_FEATURES, PROJECTED_GRID_MIN_SLICES,
     REVERSE_STATIC_WORK_LIMIT, SHARED_RESERVE, array, cg_block_rows,
     cg_left_spine, component_layout, cuda_sm_query, cuda_store,
     opt_in_contract_shared_memory, segmented_workspace_planes, shared_memory_budget,
@@ -382,16 +382,16 @@ PARTITION_STREAMS = """
             std::array streams{stream, stream, stream};
             for (size_t i = 1; i < stream_count; ++i)
                 streams[i] = c10::cuda::getStreamFromPool(false, device);
-            c10::cuda::CUDAEvent ready;
-            std::array<c10::cuda::CUDAEvent, stream_count - 1> done;
+            StreamEvent ready;
+            std::array<StreamEvent, stream_count - 1> done;
             ready.record(stream);
             for (size_t i = 1; i < stream_count; ++i)
-                ready.block(streams[i]);
+                ready.wait(streams[i]);
             for (size_t i = 0; i < launches.size(); ++i)
                 launch(launches[i], streams[i % stream_count].stream());
             for (size_t i = 1; i < stream_count; ++i) {
                 done[i - 1].record(streams[i]);
-                done[i - 1].block(stream);
+                done[i - 1].wait(stream);
             }
 """
 
@@ -408,7 +408,7 @@ int choose_terminal_rows(int64_t nodes) {
 
 TERMINAL_LAUNCH = """
             auto tail_streams = streams;
-            std::array<c10::cuda::CUDAEvent, stream_count> tail_done;
+            std::array<StreamEvent, stream_count> tail_done;
             if (terminal_rows) {
                 const auto offset = [leading_rows](auto* ptr, Index stride) {
                     return ptr ? ptr + leading_rows * stride : nullptr;
@@ -417,7 +417,7 @@ TERMINAL_LAUNCH = """
                     ? contraction_sw + gradient_shards * BASIS_WEIGHT_SIZE : nullptr;
                 for (size_t i = 0; i < stream_count; ++i) {
                     tail_streams[i] = c10::cuda::getStreamFromPool(false, device);
-                    ready.block(tail_streams[i]);
+                    ready.wait(tail_streams[i]);
                 }
                 for (size_t i = 0; i < launches.size(); ++i)
                     launches[i](
@@ -446,7 +446,7 @@ def partition_launch(calls, params, *, staged_weights=False, stream_limit=3):
         streams += """
             if (terminal_rows)
                 for (auto& event : tail_done)
-                    event.block(stream);"""
+                    event.wait(stream);"""
         concurrent = "concurrent_kernels"
     return f"""        const auto launches = std::array{{{functions}}};
         const auto launch = [&](auto kernel, cudaStream_t execution) {{
@@ -610,7 +610,7 @@ def split_cg(pieces, *, projection=False, stage="double_backward", attribute_var
     # Many independent reverse ranges can share the same ready and done events.
     separate_streams = stage == "double_backward" or (stage == "backward" and len(calls) >= 8)
     if separate_streams and len(calls) > 1:
-        includes += "#include <array>\n#include <c10/cuda/CUDAEvent.h>\n"
+        includes += "#include <array>\n" + CUDA_STREAM_EVENT
         launch = partition_launch(calls, params, staged_weights=staged_weights,
                                   stream_limit=2 if stage == "backward" else 3)
     else:

@@ -126,17 +126,46 @@ def opt_in_contract_shared_memory(source):
     return rendered
 
 
-def cuda_stream_events(ready, done, primary, worker, *, condition=None, spaces=8, namespace="c10"):
+CUDA_STREAM_EVENT = r"""namespace {
+// Each contraction run holds the device guard until its events are destroyed.
+class StreamEvent {
+public:
+    StreamEvent() = default;
+    StreamEvent(const StreamEvent&) = delete;
+    StreamEvent& operator=(const StreamEvent&) = delete;
+
+    ~StreamEvent() {
+        if (event) C10_CUDA_CHECK_WARN(cudaEventDestroy(event));
+    }
+
+    void record(cudaStream_t stream) {
+        if (!event) C10_CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        C10_CUDA_CHECK(cudaEventRecord(event, stream));
+    }
+
+    void wait(cudaStream_t stream) const {
+        C10_CUDA_CHECK(cudaStreamWaitEvent(stream, event, 0));
+    }
+
+private:
+    cudaEvent_t event = nullptr;
+};
+}  // namespace
+
+"""
+
+
+def cuda_stream_events(ready, done, primary, worker, *, condition=None, spaces=8):
     """Emit matching dependencies on either side of work on a second stream."""
     padding = " " * spaces
 
     def wait(event, producer, consumer):
-        body = f"{event}.record({producer});\n{event}.block({consumer});"
+        body = f"{event}.record({producer});\n{event}.wait({consumer});"
         if condition:
             body = f"if ({condition}) {{\n{indent(body, '    ')}\n}}"
         return indent(body, padding) + "\n"
 
-    declaration = f"{padding}{namespace}::cuda::CUDAEvent {ready}, {done};\n"
+    declaration = f"{padding}StreamEvent {ready}, {done};\n"
     return declaration + wait(ready, primary, worker), wait(done, worker, primary)
 
 

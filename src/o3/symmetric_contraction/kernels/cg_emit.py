@@ -9,7 +9,10 @@ from math import fsum
 from string import Template
 from textwrap import indent
 
-from .utils import SHARED_RESERVE, angular_rows, array, cg_rows, channel_tile_loop, cuda_stream_events, segmented_workspace_planes
+from .utils import (
+    CUDA_STREAM_EVENT, SHARED_RESERVE, angular_rows, array, cg_rows, channel_tile_loop,
+    cuda_stream_events, segmented_workspace_planes,
+)
 
 
 def fused_products(terms, initial=None):
@@ -562,8 +565,8 @@ def share_reverse_attribute_state(text, definitions, calls, *, second=False):
 
 def shard_projected_backward(source):
     """Reuse the native CTA body while separating weight-gradient atom ranges."""
-    include = "#include <c10/cuda/CUDAGuard.h>"
-    source = source.replace(include, include + "\n#include <c10/cuda/CUDAEvent.h>", 1)
+    namespace = source.index("namespace ")
+    source = source[:namespace] + CUDA_STREAM_EVENT + source[namespace:]
     allocation = "        auto basis_grad = need_weights ? at::empty({BASIS_WEIGHT_SIZE}, weights.options()) : at::Tensor();"
     source = source.replace(allocation, SHARDED_WEIGHT_ALLOCATION[1:].rstrip("\n"), 1)
     begin = source.index("        const auto kernel = with_attributes ?", source.index("pybind11::tuple run("))

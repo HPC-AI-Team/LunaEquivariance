@@ -12,7 +12,7 @@ from .segmented import (
     INIT, NAMESPACE, TERMS_PER_SLICE, WEIGHT_MIX, balanced_cuts, contraction_initializer,
 )
 from .utils import (
-    BLOCK_SIZE, CACHE_ACCESS_COST, CGPreparation, DEFAULT_BLOCK_SHARED_BYTES, HOT_PAIR_MIN_SLICES,
+    BLOCK_SIZE, CACHE_ACCESS_COST, CGPreparation, CUDA_STREAM_EVENT, DEFAULT_BLOCK_SHARED_BYTES, HOT_PAIR_MIN_SLICES,
     PACK_FEATURES, PROJECTED_GRID_MIN_SLICES, SHARED_RESERVE, angular_rows, array, component_layout,
     cuda_opt_in_shared_memory, cuda_stream_events, local_components, reachable_cg_spines, shared_memory_budget,
 )
@@ -1636,7 +1636,7 @@ void initialize() {{{INIT}}}
     begin = body.index(CONTRACT)
     end = body.index(");", begin) + len(");")
     midpoint = (len(launches) + 1) // 2
-    ready, done = cuda_stream_events("ready", "done", "stream", "worker", namespace="at")
+    ready, done = cuda_stream_events("ready", "done", "stream", "worker")
     schedule = ["        const auto worker = at::cuda::getStreamFromPool(false, stream.device_index());\n" + ready.rstrip()]
     for i, launch in enumerate(launches[:midpoint]):
         schedule.append(launch)
@@ -1648,7 +1648,7 @@ void initialize() {{{INIT}}}
         "PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {",
         *initializers, f'    m.def("run", &{NAMESPACE}::run_forward);', "}", "",
     ))
-    host = '#include <ATen/cuda/CUDAEvent.h>\n' + source[:index]
+    host = source[:index] + CUDA_STREAM_EVENT
     return host + "".join(declarations) + helpers + body + binding, *devices
 
 

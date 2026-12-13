@@ -23,7 +23,7 @@ from .segmented import (
     TARGET_WARPS, TERMS_PER_SLICE, balanced_cuts, channel_tile_work, split_static_pairs, staged_second_geometry,
 )
 from .utils import (
-    CACHE_ACCESS_COST, CGPreparation, CUDA_COMPONENT, REVERSE_STATIC_WORK_LIMIT, SHARED_RESERVE, array,
+    CACHE_ACCESS_COST, CGPreparation, CUDA_COMPONENT, CUDA_STREAM_EVENT, REVERSE_STATIC_WORK_LIMIT, SHARED_RESERVE, array,
     cg_block_rows, cg_path_limits, cg_rows, component_layout, cuda_sm_query, cuda_store, cuda_stream_events,
     local_components, reachable_cg_spines, shared_memory_budget,
 )
@@ -831,14 +831,14 @@ CUDA_SOURCE = Template(r"""
 #include <pybind11/stl.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
-$cuda_stream_header#include <c10/cuda/CUDAException.h>
+$allocator_header#include <c10/cuda/CUDAException.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <type_traits>
 
-namespace symmetric_cg_third {
+${stream_event}namespace symmetric_cg_third {
 
 using Element = $element_type;
 using Index = int64_t;
@@ -5284,8 +5284,8 @@ __device__ __forceinline__ PackedJet load_packed(const PackedJet* ptr) {
         prefix_pack_launch=launch_pack("false", prefix_buckets), prefix_grad_launch=prefix_grad_launch,
         raw_pack_launch=launch_pack("true", raw_buckets), raw_grad_launch=raw_grad_launch,
         transpose_attributes=transpose_attributes,
-        cuda_stream_header=(('#include <c10/cuda/CUDAEvent.h>\n' if overlap_batches or parallel_cohorts else "")
-                            + ('#include <c10/cuda/CUDACachingAllocator.h>\n' if overlap_batches else "")),
+        allocator_header='#include <c10/cuda/CUDACachingAllocator.h>\n' if overlap_batches else "",
+        stream_event=CUDA_STREAM_EVENT if overlap_batches or parallel_cohorts else "",
         batch_setup=BATCH_OVERLAP_SETUP if overlap_batches else "",
         batch_select=BATCH_OVERLAP_STREAM if overlap_batches else "",
         batch_join=BATCH_OVERLAP_JOIN if overlap_batches else "",
