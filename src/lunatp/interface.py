@@ -1,4 +1,4 @@
-"""Tensor-product preparation and functional calls with explicit weights."""
+"""Tensor-product preparation and functional calls."""
 
 from __future__ import annotations
 
@@ -21,11 +21,11 @@ from .uuu.convolution.ops import lunatp_uuu_conv_func
 from .uuu.convolution.kernels.utils import build_uuu_conv_metadata, configure_uuu_conv
 from .uvu.tensor_product.ops import lunatp_uvu_func
 from .uvu.tensor_product.kernels.utils import build_uvu_metadata
-from .uvu.convolution.ops import lunatp_uvu_conv_func
+from .uvu.convolution.ops import projected_conv as run_uvu_projected_conv, lunatp_uvu_conv_func
 from .uvu.convolution.kernels.utils import build_uvu_conv_metadata, configure_uvu_conv
 from .uvw.tensor_product.ops import lunatp_uvw_func
 from .uvw.tensor_product.kernels.utils import build_uvw_metadata
-from .uvw.convolution.ops import lunatp_uvw_conv_func
+from .uvw.convolution.ops import projected_conv as run_uvw_projected_conv, lunatp_uvw_conv_func
 from .uvw.convolution.kernels.utils import (
     FORWARD_SPLIT_CHANNELS, BACKWARD_NEIGHBOR_SPLITS,
     NODE_NEIGHBOR_SPLITS, get_uvw_conv_backward_grid_tasks,
@@ -207,6 +207,12 @@ def cached_tensor_product(
     )
 
 
+@torch.compiler.assume_constant_result
+def projected_conv_config(*args):
+    with _disable_current_modes():
+        return cached_tensor_product(*args)
+
+
 def tensor_product(
     x, y, weight=None, *, irreps_in1=None, irreps_in2=None, irreps_out=None,
     instructions=None, in1_var=None, in2_var=None, out_var=None,
@@ -239,17 +245,44 @@ def tensor_product_conv(
     x, edge_attr, weight=None, *, graph, irreps_in1=None, irreps_in2=None, irreps_out=None,
     instructions=None, in1_var=None, in2_var=None, out_var=None,
     irrep_normalization=None, path_normalization=None, shared_weights=False,
-    config=None, **kwargs,
+    config=None, radial_features=None, projection_weight=None, projection_bias=None, **kwargs,
 ):
-    """Contract edge messages and sum by destination, using explicit weights.
+    """Contract edge messages and sum by destination.
 
     All connection modes require an explicit LunaTPGraph. Reuse it
     across layers with the same topology; edge data follows its input ordering.
+
+    For FP32 UVU and UVW, pass radial_features [E, K], projection_weight [W, K],
+    and an optional projection_bias [W] to fuse the edge-weight projection.
+    Pass nn.Linear.weight and nn.Linear.bias directly and omit weight.
     """
+    projected = (
+        radial_features is not None or projection_weight is not None or projection_bias is not None
+    )
+    if projected:
+        if weight is not None or radial_features is None or projection_weight is None:
+            raise ValueError("Pass either weight or both radial_features and projection_weight")
+        if shared_weights:
+            raise ValueError("Radial projection requires external per-edge weights")
+        if kwargs.pop("env", None) is not None or kwargs.pop("return_l0_feat", False):
+            raise ValueError("Radial projection does not support env or return_l0_feat")
+        if kwargs:
+            raise TypeError(f"Unexpected radial projection arguments: {', '.join(kwargs)}")
+        inputs = (x, edge_attr, radial_features, projection_weight)
+        if not x.is_cuda or graph.src.device != x.device or any(
+            value.dtype != torch.float32 or value.device != x.device for value in inputs
+        ):
+            raise ValueError("Radial projection requires FP32 inputs and a graph on the same CUDA device")
+        if projection_bias is not None and (
+            projection_bias.dtype != torch.float32 or projection_bias.device != x.device
+        ):
+            raise ValueError("projection_bias must be FP32 and on the input CUDA device")
+
     if config is None:
         if irreps_in1 is None or irreps_in2 is None or irreps_out is None or instructions is None:
             raise TypeError("Supply irreps and instructions, or a prepared config")
-        config = cached_tensor_product(
+        prepare = projected_conv_config if projected else cached_tensor_product
+        config = prepare(
             irreps_in1 if isinstance(irreps_in1, str) else str(Irreps(irreps_in1)),
             irreps_in2 if isinstance(irreps_in2, str) else str(Irreps(irreps_in2)),
             irreps_out if isinstance(irreps_out, str) else str(Irreps(irreps_out)),
@@ -259,7 +292,33 @@ def tensor_product_conv(
             None if out_var is None else tuple(out_var),
             irrep_normalization, path_normalization, shared_weights, x.dtype, True,
         )
-    return config.run(config, x, edge_attr, weight, graph=graph, **kwargs)
+    if not projected:
+        return config.run(config, x, edge_attr, weight, graph=graph, **kwargs)
+
+    if config.index_mode == "uvu_conv":
+        run = run_uvu_projected_conv
+    elif config.index_mode == "uvw_conv":
+        if config.weight_mode != "external":
+            raise ValueError("Radial projection requires external per-edge weights")
+        run = run_uvw_projected_conv
+    else:
+        raise ValueError("Radial projection requires a UVU or UVW convolution configuration")
+    if config.compute_dtype != torch.float32:
+        raise ValueError("Radial projection requires an FP32 configuration")
+    meta = config.meta
+    if (x.shape != (graph.num_nodes, meta["in1_dim"])
+            or edge_attr.shape != (graph.src.numel(), meta["in2_dim"])
+            or radial_features.ndim != 2 or radial_features.shape[0] != edge_attr.shape[0]
+            or not 0 < radial_features.shape[1] < 2**31):
+        raise ValueError("Input shapes do not match the convolution, graph or radial projection")
+    if projection_weight.shape != (meta["weight_numel"], radial_features.shape[1]):
+        raise ValueError("projection_weight must have shape [weight_numel, K]")
+    if projection_bias is not None and projection_bias.shape != (meta["weight_numel"],):
+        raise ValueError("projection_bias must have shape [weight_numel]")
+    return run(
+        x, edge_attr, radial_features, projection_weight.T,
+        graph=graph, config=config, bias=projection_bias,
+    )
 
 
 __all__ = ["tensor_product", "tensor_product_conv", "prepare_tensor_product"]

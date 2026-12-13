@@ -9,11 +9,16 @@ from ....utils import is_compiling
 from ...graph import LunaTPGraph, get_graph_with_int64_offsets
 from ...utils.layout import select_indexing, compiled_config, compiled_operator
 from ...utils.runtime import prepare_gradient
-from .kernels.utils import get_backward_node_limit
+from .kernels.utils import get_backward_node_limit, get_uvw_conv_tr_grid_tasks
 from .kernels.forward import run as run_forward
 from .kernels.backward import run as run_backward
 from .kernels.double_backward import run as run_double_backward
 from .kernels.triple_backward import run as run_triple_backward, run_envelope_backward
+from .kernels_projection.affine import run_affine
+from .kernels_projection.forward import run as run_projection_forward
+from .kernels_projection.backward import run as run_projection_backward
+from .kernels_projection.double_backward import run as run_projection_double_backward
+from .kernels_projection.triple_backward import run as run_projection_triple_backward
 
 
 @torch.library.custom_op("lunatp::uvw_conv_forward", mutates_args=(),
@@ -425,3 +430,110 @@ class UVWConvDoubleBackward(torch.autograd.Function):
             ge if needs[9] else None,
             gre if needs[10] else None,
         )
+
+
+# Fused weight projection.
+
+@torch.compiler.assume_constant_result
+def fused_edge_index_limit(meta):
+    # Fused projection needs edge offsets, but never indexes a weight row per edge.
+    specs = meta['generated_specs']
+    parts = sum((spec['in_channels'] + 31) // 32 for spec in specs)
+    edge_span = max(1, meta['in2_dim'] * parts)
+    grid_span = get_uvw_conv_tr_grid_tasks(meta) if specs else 1
+    return ((1 << 31) - 1024) // max(edge_span, grid_span)
+
+
+def projected_conv(
+    x: torch.Tensor,
+    edge_attr: torch.Tensor,
+    edge_features: torch.Tensor,
+    projection: torch.Tensor,
+    *,
+    graph: LunaTPGraph,
+    config,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    compiling = is_compiling()
+    if (graph.src_rowptr.dtype == torch.int64 or needs_wide_node_index(config, x, compiling=compiling)
+            or (edge_attr.shape[0] > config.index_edge_limit
+                and edge_attr.shape[0] > fused_edge_index_limit(config.meta))
+            or edge_features.numel() > 2**31 - 1 or projection.numel() > 2**31 - 1):
+        config = select_indexing(config, x.shape[0], edge_attr.shape[0])
+    if config.index_bits == 64:
+        graph = get_graph_with_int64_offsets(graph, cache=not compiling)
+    x, edge_attr, edge_features, projection = (
+        value.contiguous() for value in (x, edge_attr, edge_features, projection)
+    )
+    if compiling or bias is not None:
+        bias = bias.contiguous() if bias is not None else None
+        return run_affine(config, graph, x, edge_attr, edge_features, projection, bias)
+    return _ProjectedConvForward.apply(config, graph, x, edge_attr, edge_features, projection)
+
+
+class _ProjectedConvForward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, op, graph, x, y, phi, projection):
+        ctx.op, ctx.graph = op, graph
+        ctx.save_for_backward(x, y, phi, projection)
+        ctx.set_materialize_grads(False)
+        return run_projection_forward(op, x, y, phi, projection, graph)
+
+    @staticmethod
+    def backward(ctx, g):
+        if g is None:
+            return (None,) * 6
+        inputs = ctx.saved_tensors
+        needs = ctx.needs_input_grad[2:]
+        g = g.contiguous()
+        if torch.is_grad_enabled():
+            result = _ProjectedConvBackward.apply(ctx.op, ctx.graph, *inputs, g, needs)
+        else:
+            result = run_projection_backward(ctx.op, *inputs, g, ctx.graph, needs=needs)
+        return None, None, *result
+
+
+class _ProjectedConvBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, op, graph, x, y, phi, projection, g, needs):
+        ctx.op, ctx.graph = op, graph
+        ctx.save_for_backward(x, y, phi, projection, g)
+        ctx.set_materialize_grads(False)
+        return run_projection_backward(op, x, y, phi, projection, g, graph, needs=needs)
+
+    @staticmethod
+    def backward(ctx, rx, ry, rphi, rprojection):
+        inputs = ctx.saved_tensors
+        directions = tuple(
+            value.contiguous() if value is not None else None
+            for value in (rx, ry, rphi, rprojection)
+        )
+        needs = ctx.needs_input_grad[2:7]
+        if torch.is_grad_enabled():
+            result = _ProjectedConvDoubleBackward.apply(ctx.op, ctx.graph, *inputs, *directions, needs)
+        else:
+            result = run_projection_double_backward(ctx.op, *inputs, *directions, ctx.graph, needs=needs)
+        return None, None, *result, None
+
+
+class _ProjectedConvDoubleBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, op, graph, x, y, phi, projection, g, rx, ry, rphi, rprojection, needs):
+        ctx.op, ctx.graph = op, graph
+        ctx.save_for_backward(x, y, phi, projection, g, rx, ry, rphi, rprojection)
+        ctx.set_materialize_grads(False)
+        return run_projection_double_backward(
+            op, x, y, phi, projection, g, rx, ry, rphi, rprojection, graph, needs=needs,
+        )
+
+    @staticmethod
+    def backward(ctx, sx, sy, sphi, sprojection, sg):
+        directions = tuple(
+            value.contiguous() if value is not None else None
+            for value in (sx, sy, sphi, sprojection, sg)
+        )
+        result = run_projection_triple_backward(
+            ctx.op, *ctx.saved_tensors, *directions, ctx.graph,
+            needs=ctx.needs_input_grad[2:11],
+        )
+        return None, None, *result, None

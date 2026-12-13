@@ -163,10 +163,14 @@ def load_cuda_extension(
     use_fast_math: bool = True,
     index_bits: int = 32,
     minimal_headers: bool = False,
+    compact_native: bool = False,
 ):
     """Compile native CUDA, discovering CUTLASS only for sources that include it."""
     if not re.fullmatch(r"[0-9]{2,3}[af]?", arch) or int(arch.rstrip("af")) < 80:
         raise ValueError(f"unsupported CUDA architecture: {arch}")
+
+    if compact_native and index_bits != 32:
+        raise ValueError("Compact native CUDA requires 32-bit indexing")
 
     # New generated kernels use only Tensor, empty, and the Python caster.
     # Avoid parsing the complete C++ frontend in every CUDA specialization.
@@ -181,7 +185,7 @@ def load_cuda_extension(
         )
     uses_streams = "LUNAEQ_AUXILIARY_STREAMS" in source
     source = bind_stream_pool_source(source)
-    source = make_index_variants_source(source, name_prefix)
+    source = make_index_variants_source(source, name_prefix, compact_only=compact_native)
 
     # Inspect includes after stripping comments, before discovering headers.
     directives = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.DOTALL)
@@ -195,8 +199,9 @@ def load_cuda_extension(
     cuda_cflags = [
         "-O3", *BINDING_CFLAGS,
         f"-gencode=arch=compute_{arch},code=sm_{arch}",
-        f"-gencode=arch=compute_{arch},code=compute_{arch}",
     ]
+    if not compact_native:
+        cuda_cflags.append(f"-gencode=arch=compute_{arch},code=compute_{arch}")
     if use_fast_math:
         cuda_cflags.append("--use_fast_math")
     extension = load_extension(

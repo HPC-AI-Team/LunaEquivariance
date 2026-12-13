@@ -53,8 +53,11 @@ class TensorProductConvReference(torch.nn.Module):
                 self.weight_slices.append(section)
 
     def forward(
-        self, x, edge_attr, weight=None, *, graph, env=None, return_l0_feat=False
+        self, x, edge_attr, weight=None, *, graph, env=None, return_l0_feat=False,
+        radial_features=None, projection_weight=None, projection_bias=None,
     ):
+        if radial_features is not None:
+            weight = torch.nn.functional.linear(radial_features, projection_weight, projection_bias)
         source = x[graph.src.long()]
         edge = self.tp(source, edge_attr, weight)
         messages = edge if env is None else edge * env.reshape(-1, 1)
