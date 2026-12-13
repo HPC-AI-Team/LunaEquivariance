@@ -6,6 +6,7 @@ from copy import deepcopy
 import pytest
 import torch
 from e3nn.o3 import Irreps, TensorProduct as E3nnTensorProduct
+from torch.fx.experimental.proxy_tensor import make_fx
 
 from LunaEquivariance import TensorProduct, TensorProductConfig, TensorProductConv
 from LunaEquivariance.utils.testing import check_compatibility
@@ -306,6 +307,11 @@ def test_constructor_registers_internal_weights(from_e3nn):
     assert module.internal_weights and module.shared_weights
     assert module.weight.dtype == torch.float64
     assert module.weight is dict(module.named_parameters())["tp.weight"]
+    x = torch.empty(3, module.irreps_in1.dim, dtype=module.weight.dtype)
+    traced = make_fx(module, tracing_mode="fake", _allow_non_fake_inputs=True)(x, x)
+    assert any(
+        node.target == torch.ops.lunatp.uvu_forward.default for node in traced.graph.nodes
+    )
     before = module.weight.detach().clone()
     optimizer = torch.optim.SGD(module.parameters(), lr=0.1)
     module.weight.sum().backward()

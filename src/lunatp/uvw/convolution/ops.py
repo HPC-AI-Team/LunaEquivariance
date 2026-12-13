@@ -9,6 +9,7 @@ from ....utils import is_compiling
 from ...graph import LunaTPGraph, get_graph_with_int64_offsets
 from ...utils.layout import select_indexing, compiled_config, compiled_operator
 from ...utils.runtime import prepare_gradient
+from .kernels.utils import get_backward_node_limit
 from .kernels.forward import run as run_forward
 from .kernels.backward import run as run_backward
 from .kernels.double_backward import run as run_double_backward
@@ -201,6 +202,23 @@ def pad_node_gradient(gradient, template):
     return gradient
 
 
+@torch.compiler.assume_constant_result
+def compiled_backward_node_limit(config, device):
+    return get_backward_node_limit(compiled_operator(config), device)
+
+
+def needs_wide_node_index(op, x, *, compiling=False):
+    nodes = x.shape[0]
+    if not compiling and nodes <= op.index_node_limit:
+        return False
+    if torch.compiler.is_compiling():
+        backward_limit = compiled_backward_node_limit(op._torch_config, x.device)
+    else:
+        backward_limit = get_backward_node_limit(op, x.device)
+    # Use one shape guard so an exported graph can span the conservative bound.
+    return nodes > min(op.forward_node_limit, backward_limit)
+
+
 def lunatp_uvw_conv_func(
     op,
     x,
@@ -229,11 +247,12 @@ def lunatp_uvw_conv_func(
     FP32/FP64 dtype. Shared and external weights support all mixed derivatives,
     including env.
     """
-    if (graph.src_rowptr.dtype == torch.int64 or x.shape[0] > op.index_node_limit
+    compiling = is_compiling()
+    if (graph.src_rowptr.dtype == torch.int64 or needs_wide_node_index(op, x, compiling=compiling)
             or edge_attr.shape[0] > op.index_edge_limit):
         op = select_indexing(op, x.shape[0], edge_attr.shape[0])
     if op.index_bits == 64:
-        graph = get_graph_with_int64_offsets(graph, cache=not is_compiling())
+        graph = get_graph_with_int64_offsets(graph, cache=not compiling)
     x = x.contiguous()
     edge_attr = edge_attr.contiguous()
     weight = weight.contiguous()
@@ -241,7 +260,7 @@ def lunatp_uvw_conv_func(
         if env.ndim == 1:
             env = env.unsqueeze(-1)
         env = env.contiguous()
-    if is_compiling():
+    if compiling:
         tables = [
             graph.src, graph.dst, graph.dst_rowptr, graph.src_rowptr,
             graph.edge_ids_by_src, graph.edge_ids_by_dst,

@@ -13,7 +13,7 @@ from .utils import (
     FORWARD_SPLIT_EDGES,
 )
 from .....utils.precision import float_literal, cuda_source_to_fp64
-from .....utils.extension import load_tp_extension
+from .....utils.extension import get_cuda_arch, get_device_properties, load_tp_extension
 from ....utils.layout import (
     UvuPathSpec,
     build_signed_ij_classes,
@@ -124,10 +124,11 @@ def make_uvu_conv_fwd_source(
     merge_channel_chunks: bool = False,
     variable_channels: bool = False,
     weight_index_type: str | None = None,
-    resident_threads: int = 1024,
+    resident_threads: int,
     task_warps: int | None = None,
     degree_tiers: bool = False,
     split_edges: bool = False,
+    neighbor_warps: int = 0,
 ) -> str:
     if split_edge_chunk <= 0:
         raise ValueError("split edge chunk must be positive")
@@ -192,7 +193,7 @@ def make_uvu_conv_fwd_source(
         use_launch_bounds and min_blocks >= 5
     )
     use_collaborative_order = mode == "neighbors"
-    forward_edge_warps = 2 if use_collaborative_order else 1
+    forward_edge_warps = (neighbor_warps or 2) if use_collaborative_order else 1
     use_direct_tasks = mode == "tasks"
     if use_direct_tasks:
         group_tiles = [
@@ -403,7 +404,7 @@ if (split_node) {
                 stream_l0_stores = (
                     return_l0 and l0_dim >= UVU_CONV_L0_STREAM_STORE_THRESHOLD
                 )
-                edge_stride = 2 if collaborative else 1
+                edge_stride = forward_edge_warps if collaborative else 1
                 wide_weight_product = variable_channels
                 y_name_base = 0 if y_load_base is None else int(y_load_base)
                 unique_i = sorted(
@@ -1064,8 +1065,8 @@ if (split_node) {
     const int warp_id = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int edge_warp = warp_id;
-    const int t = node_order[blockIdx.x];
-    const int exec = blockIdx.y;
+    const int t = node_order[{node_rank}];
+    const int exec = {node_tile};
 
 {forward_cases}
     __syncthreads();
@@ -1077,7 +1078,10 @@ if (split_node) {
             if (slot >= store_count)
                 break;
             const int partial_base = (slot * GEN_FORWARD_EDGE_WARPS) * GEN_CHANNEL_CHUNK + lane;
-            const float value = partials[partial_base] + partials[partial_base + GEN_CHANNEL_CHUNK];
+            float value = partials[partial_base];
+#pragma unroll
+            for (int peer = 1; peer < GEN_FORWARD_EDGE_WARPS; ++peer)
+                value += partials[partial_base + peer * GEN_CHANNEL_CHUNK];
             {collaborative_store}(out + Index(t) * {out_dim} + GEN_FORWARD_STORE_OFFSETS[metadata_base + slot] +
                                             lane * GEN_FORWARD_STORE_STRIDES[metadata_base + slot],
                                         value);
@@ -1097,6 +1101,8 @@ if (split_node) {
             collaborative_tail_guard=collaborative_tail_guard,
             collaborative_store=collaborative_store,
             out_dim=out_dim,
+            node_rank="Index(blockIdx.x) / GEN_NUM_FORWARD_EXECS" if neighbor_warps else "blockIdx.x",
+            node_tile="Index(blockIdx.x) % GEN_NUM_FORWARD_EXECS" if neighbor_warps else "blockIdx.y",
         )
     else:
         ordered_kernel_source = r"""
@@ -1134,8 +1140,9 @@ if (split_node) {
         )
     if use_collaborative_order:
         ordered_grid = (
-            "const dim3 grid(static_cast<unsigned int>(num_nodes), "
-            "GEN_NUM_FORWARD_EXECS);"
+            "const dim3 grid(static_cast<unsigned int>(num_nodes * GEN_NUM_FORWARD_EXECS));"
+            if neighbor_warps else
+            "const dim3 grid(static_cast<unsigned int>(num_nodes), GEN_NUM_FORWARD_EXECS);"
         )
     elif use_direct_tasks:
         ordered_grid = "const dim3 grid(static_cast<unsigned int>((num_tasks + GEN_FORWARD_TASK_TEAMS - 1) / GEN_FORWARD_TASK_TEAMS));"
@@ -1311,7 +1318,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     )
 
 
-def load_forward(op, *, return_l0=False, with_env=False, split_edges=False):
+def load_forward(op, device, *, return_l0=False, with_env=False, split_edges=False, neighbor_warps=0):
     forward_uniform_channels = (
         len({int(spec["channels"]) for spec in op.generated_specs}) == 1
     )
@@ -1321,6 +1328,10 @@ def load_forward(op, *, return_l0=False, with_env=False, split_edges=False):
         if not UVU_CONV_NEIGHBOR_TASK_LIMIT < tasks <= UVU_CONV_FWD_TILE_TABLE_LIMIT:
             return None
         op._forward_split_tasks = tasks
+    properties = get_device_properties(device)
+    resident_threads = properties.max_threads_per_multi_processor // 2
+    if op.compute_dtype == torch.float64:
+        resident_threads = resident_threads * 5 // 8
     forward_source = make_uvu_conv_fwd_source(
         op.generated_specs,
         in1_dim=op.in1_dim,
@@ -1343,8 +1354,9 @@ def load_forward(op, *, return_l0=False, with_env=False, split_edges=False):
         merge_channel_chunks=(forward_uniform_channels or op.in2_dim >= 25),
         variable_channels=not forward_uniform_channels,
         weight_index_type="WeightIndex",
-        resident_threads=640 if op.compute_dtype == torch.float64 else 1024,
+        resident_threads=resident_threads,
         degree_tiers=op.forward_degree_tiers,
+        neighbor_warps=neighbor_warps,
         split_edges=split_edges,
         split_edge_chunk=FORWARD_SPLIT_EDGES if split_edges else 40,
     )
@@ -1359,6 +1371,7 @@ def load_forward(op, *, return_l0=False, with_env=False, split_edges=False):
         else forward_source,
         max_channels=op.max_channels,
         index_bits=op.index_bits,
+        arch=get_cuda_arch(device),
     )
     return plain_ext
 
@@ -1383,11 +1396,11 @@ def run(
         split_nodes and max_degree > max(
             3 * FORWARD_SPLIT_EDGES, 2 * y.shape[0] // max(1, x_node.shape[0])
         )
-        and op.compute_dtype == torch.float32 and env is None and not return_l0
+        and env is None and not return_l0
     ):
-        key = ("split", FORWARD_SPLIT_EDGES)
+        key = (x_node.device, "split", FORWARD_SPLIT_EDGES)
         if key not in op._forward_extensions:
-            op._forward_extensions[key] = load_forward(op, split_edges=True)
+            op._forward_extensions[key] = load_forward(op, x_node.device, split_edges=True)
         split_ext = op._forward_extensions[key]
         if split_ext is not None:
             parts = 1 << (((max_degree + FORWARD_SPLIT_EDGES - 1) // FORWARD_SPLIT_EDGES - 1).bit_length())
@@ -1415,10 +1428,25 @@ def run(
         )
         return result
 
-    key = (env is not None, return_l0 and op.l0_dim > 0)
+    # Reuse cached edge data across channel tiles and give long rows more edge workers.
+    neighbor_warps = 0
+    num_nodes = x_node.shape[0]
+    if (
+        2 * max_degree * num_nodes > 3 * y.shape[0]
+        and (op.compute_dtype == torch.float32 or (env is None and not return_l0))
+        and num_nodes * UVU_CONV_NEIGHBOR_TASK_LIMIT < (1 << 31)
+    ):
+        # Add two edge workers when the longest row carries two extra edge tiles.
+        extra_edges = max_degree - y.shape[0] // num_nodes
+        neighbor_warps = 4 if extra_edges >= 2 * FORWARD_SPLIT_EDGES else 2
+    with_env = env is not None
+    with_l0 = return_l0 and op.l0_dim > 0
+    key = (x_node.device, with_env, with_l0, neighbor_warps)
     ext = op._forward_extensions.get(key)
     if ext is None:
-        ext = load_forward(op, with_env=key[0], return_l0=key[1])
+        ext = load_forward(
+            op, x_node.device, with_env=with_env, return_l0=with_l0, neighbor_warps=neighbor_warps,
+        )
         op._forward_extensions[key] = ext
     ext.run_uvu_conv_fwd_ordered(
         x_node,

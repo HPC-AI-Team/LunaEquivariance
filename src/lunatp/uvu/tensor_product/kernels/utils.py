@@ -6,13 +6,14 @@ from math import prod
 
 import torch
 
-from .....utils.extension import load_tp_extension
+from .....utils.extension import get_cuda_arch, get_device_properties, load_tp_extension
 from ....utils.cg import build_cg_terms, wigner_3j
 from ....utils.layout import UvuTensorPathSpec
+from ....utils.runtime import get_max_block_threads, registers_per_thread
 
 
 SHARED_WEIGHT_ROWS = 64
-UVU_FUSED_REGISTER_BUDGET = 128
+SHARED_WEIGHT_PARTIAL_BYTES = 512 * 1024
 
 def build_uvu_metadata(tp, dtype):
     internal = bool(tp.internal_weights)
@@ -168,18 +169,38 @@ def get_uvu_launch_config(
     return 256, 256, 2
 
 
+def use_warp_y_reduce(meta, channel_set, tile, threads):
+    # A full tile can reduce within warps without a block-wide barrier.
+    return (
+        meta["weight_mode"] == "external" and len(channel_set) == 1
+        and threads == tile and threads >= 4 * meta["warp_size"]
+        and meta["max_channels"] % tile == 0
+    )
+
+
 def run_backward(op, order, *inputs, make_source, only_x=False, needs=None):
     native_needs = tuple(needs) if needs is not None else (True,) * (3, 4, 7)[order - 1]
     if not any(native_needs) and not only_x:
         return (None,) * len(native_needs)
-    key = order, native_needs
+    device = inputs[0].device
+    key = order, native_needs, device
     cached = op.kernels.get(key)
     if cached is None:
         from .backward import use_uvu_dx_dy_dw_fusion
 
+        properties = get_device_properties(device)
+        arch = get_cuda_arch(device)
+        kernel_meta = dict(
+            op.meta, warp_size=properties.warp_size,
+            register_budget=registers_per_thread(properties, 4 * properties.warp_size, 4),
+            max_block_threads=get_max_block_threads(device.index, properties),
+            registers_per_sm=properties.regs_per_multiprocessor,
+            threads_per_sm=properties.max_threads_per_multi_processor,
+            shared_budget=properties.shared_memory_per_block * 2 // 3,
+        )
         # Tiled kernels prune weight gradients but retain all feature outputs.
         # Only the fused kernel supports arbitrary output subsets.
-        outputs = list(native_needs if use_uvu_dx_dy_dw_fusion(op.meta, order)
+        outputs = list(native_needs if use_uvu_dx_dy_dw_fusion(kernel_meta, order)
                        else (True,) * len(native_needs))
         outputs[2] = native_needs[2]
         if order == 3:
@@ -191,17 +212,18 @@ def run_backward(op, order, *inputs, make_source, only_x=False, needs=None):
         phase = ("bwd", "double_bwd", "triple_bwd")[order - 1]
         source = (
             make_source(
-                op.meta, need_grad_weight=need_grad_weight, need_grad_rw=need_grad_rw,
+                kernel_meta, need_grad_weight=need_grad_weight, need_grad_rw=need_grad_rw,
                 needs=outputs,
             )
             if order == 3
-            else make_source(op.meta, need_grad_weight=need_grad_weight, needs=outputs)
+            else make_source(kernel_meta, need_grad_weight=need_grad_weight, needs=outputs)
         )
         extension = load_tp_extension(
             f"lunatp_uvu_{phase}_{op.weight_mode}_{dtype_name}",
             source,
             max_channels=op.meta["max_channels"],
             index_bits=op.index_bits,
+            arch=arch,
         )
         if order == 1:
             launch = (
@@ -225,3 +247,76 @@ def run_backward(op, order, *inputs, make_source, only_x=False, needs=None):
     values = iter(result)
     gradients = tuple(next(values) if needed else None for needed in outputs)
     return tuple(value if needed else None for value, needed in zip(gradients, native_needs))
+
+
+def tile_uvu_y_paths(specs, term_budget):
+    """Group paths that share Y, splitting groups that exceed the term budget."""
+    groups = {}
+    for spec in specs:
+        key = spec["y_offset"], spec["d2"]
+        groups.setdefault(key, []).append(spec)
+    tiles = []
+    for key, paths in sorted(groups.items()):
+        tile = []
+        terms = 0
+        for spec in paths:
+            work = len(spec["terms"])
+            if tile and terms + work > term_budget:
+                tiles.append((key, tile))
+                tile, terms = [], 0
+            tile.append(spec)
+            terms += work
+        tiles.append((key, tile))
+    return tiles, len(tiles) != len(groups)
+
+
+def subwarp_channels(max_channels):
+    """Pack short channel rows into subwarps."""
+    return min(32, max(4, 1 << (max_channels - 1).bit_length()))
+
+
+def emit_grouped_y_sum(offset, dimensions, roles, lanes, threads, split_channels):
+    """Reduce all edge-gradient components after one shared-memory exchange."""
+    warps = threads // 32
+    lines = [
+        f"    const unsigned mask = (0xffffffffu >> (32-{lanes})) << ((threadIdx.x & 31)/{lanes}*{lanes});",
+    ]
+    for axis, name in enumerate(roles):
+        for j in range(dimensions):
+            value = f"{name}_sum{j}"
+            lines += [
+                f"    float {value} = {name}{j};",
+                "#pragma unroll",
+                f"    for (int d={lanes}/2; d>0; d/=2) {value} += __shfl_down_sync(mask, {value}, d, {lanes});",
+            ]
+            if warps == 1:
+                dest = f"{name}_out + item_y + {offset+j}"
+                store = f"atomicAdd({dest}, {value});" if split_channels else f"*({dest}) = {value};"
+                lines.append(f"    if (u == 0) {store}")
+            else:
+                lines.append(
+                    f"    if ((threadIdx.x & 31) == 0) y_partial[{axis*dimensions+j}][threadIdx.x>>5] = {value};"
+                )
+    if warps > 1:
+        lines.append("    __syncthreads();")
+        for axis, name in enumerate(roles):
+            dest = f"{name}_out + item_y + {offset} + j"
+            assignment = f"atomicAdd({dest}, total);" if split_channels else f"*({dest}) = total;"
+            lines.extend((
+                f"    for (int j=threadIdx.x; j<{dimensions}; j+=blockDim.x) {{",
+                "        float total = 0.0f;",
+                "#pragma unroll",
+                f"        for (int warp=0; warp<{warps}; ++warp) total += y_partial[{axis*dimensions}+j][warp];",
+                f"        {assignment}",
+                "    }",
+            ))
+    return lines
+
+
+def grouped_g_slots(specs):
+    """Assign private shared slots to repeated output contributions in one y group."""
+    owners = Counter(
+        (spec["out_offset"], spec["d3"], spec["channels"], k)
+        for spec in specs for k in {term[2] for term in spec["terms"]}
+    )
+    return {key: slot for slot, key in enumerate(key for key, count in owners.items() if count > 1)}

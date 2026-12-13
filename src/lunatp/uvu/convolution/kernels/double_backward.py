@@ -8,10 +8,11 @@ import torch
 from ....utils.cg import weight_channel_offset
 from ....utils.layout import CUDA_TASK_TABLE_WARP_LIMIT, UvuPathSpec, build_signed_ij_classes, l0_feature_layout
 from .....utils.precision import float_literal, cuda_source_to_fp64
-from .....utils.extension import load_tp_extension
+from .....utils.extension import get_device_properties, load_tp_extension
 from ....utils.runtime import get_overlap_state
 from .utils import (
     add_optional_arguments,
+    emit_warp_channel_stores,
     flat_coverage,
     group_source_input_paths,
     output_gradient_load,
@@ -80,6 +81,7 @@ def make_uvu_conv_double_bwd_dgrad_out_kernel(
     with_env=False,
     with_re=True,
     split_destination=False,
+    interleave_receivers=False,
 ):
     edge = "e"
     specs = [dict(spec) for spec in op.generated_specs]
@@ -433,9 +435,9 @@ __global__ void lunatp_uvuconv_double_bwd_dgrad_out_dst_tasks_fp32(
     const int32_t* __restrict__ src, const EdgeIndex* __restrict__ rowptr,
     const int32_t* __restrict__ node_order,
     float* __restrict__ hgo, int num_nodes{split_parameters}) {{
-    const int task = blockIdx.x / num_nodes;
+    const int task = {tile_index};
 {group_setup}
-    const int rank = blockIdx.x - Index(task) * num_nodes;
+    const int rank = {node_rank};
     {destination_row}
 {thread_setup}
     switch (group) {{
@@ -446,6 +448,8 @@ __global__ void lunatp_uvuconv_double_bwd_dgrad_out_dst_tasks_fp32(
 }}
 """.format(
         task_tables=task_tables,
+        tile_index=f"blockIdx.x % {task_count}" if interleave_receivers else "blockIdx.x / num_nodes",
+        node_rank=f"blockIdx.x / {task_count}" if interleave_receivers else "blockIdx.x - Index(task) * num_nodes",
         group_setup=textwrap.indent(group_setup, '    '),
         thread_setup=textwrap.indent(thread_setup, '    '),
         branches=textwrap.indent(branches, '        '),
@@ -456,14 +460,15 @@ __global__ void lunatp_uvuconv_double_bwd_dgrad_out_dst_tasks_fp32(
 
 
 def make_uvu_conv_double_bwd_dgrad_out_source(
-    op, *, with_l0=False, with_env=False, with_re=True, split_destination=False
+    op, *, with_l0=False, with_env=False, with_re=True,
+    split_destination=False, interleave_receivers=False,
 ):
     fp64 = op.compute_dtype == torch.float64
-    accumulate = not fp64 or op.has_forward_output_collision
+    accumulate = split_destination or not fp64 or op.has_forward_output_collision
     clear = (
         "    C10_CUDA_CHECK(cudaMemsetAsync(hgo.data_ptr<float>(), 0,\n"
         "                                                     hgo.numel() * sizeof(float), stream));\n"
-        if not fp64 or op.forward_output_needs_zero
+        if split_destination or not fp64 or op.forward_output_needs_zero
         else ""
     )
     edge_workers = 1 if any(int(s["channels"]) % 32 for s in op.generated_specs) else 2
@@ -472,6 +477,7 @@ def make_uvu_conv_double_bwd_dgrad_out_source(
         accumulate=accumulate,
         edge_workers=edge_workers,
         split_destination=split_destination,
+        interleave_receivers=interleave_receivers,
         index_type="Index",
         with_l0=with_l0,
         with_env=with_env,
@@ -518,7 +524,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {{
 
 def make_uvu_conv_double_bwd_source(
     op, *, with_l0=False, with_env=False, need_grad_env=True, split_destination=False,
-    split_source=False,
+    split_source=False, source_channel_limit=128, small_source_grid=False,
+    registers_per_sm, shared_limit,
 ):
     """Assemble the complete second-order derivative from source-owner and output contractions.
 
@@ -552,9 +559,17 @@ def make_uvu_conv_double_bwd_source(
     )
     fused = equal_width and components * scalar_bytes <= 96
     segmented = (split_source and not fused) or components > (25 if equal_width else 32)
+    compact_receiver = (
+        scalar_bytes == 8 and not (with_env or with_l0)
+        and (segmented or (small_source_grid and components * scalar_bytes <= 128))
+    )
     # Preserve grouped rows when the native register state cannot fuse.
     native_split = split_destination and equal_width and not fused
     max_threads = 64 if scalar_bytes == 8 and not equal_width and not segmented else 128
+    if segmented and components > 32 and small_source_grid:
+        max_threads = 32
+    elif scalar_bytes == 4 and not equal_width and not segmented:
+        max_threads = source_channel_limit
     threads = [
         max(t for t in range(32, min(c, max_threads) + 1, 32) if c % t == 0)
         for c in padded
@@ -890,12 +905,21 @@ def make_uvu_conv_double_bwd_source(
 
                 if node_tail:
                     node_lines.append("    }")
-                for node_j_idx in range(node_d2):
+                # Reserve the warp transpose for wider edge-feature rows.
+                if (not fused and node_d2 > 1 and op.in2_dim * scalar_bytes >= 64
+                        and not (node_tail or node_with_env or node_with_l0)):
+                    part = "(int64_t(partial_base) + blockIdx.z * (CHANNEL_THREADS / 32) + warp_id)"
+                    offset = f"({part} * num_edges + e) * GEN_IN2_DIM + {node_y_offset}"
                     node_lines.extend(
-                        f"        const float sum{node_j_idx} = warp_reduce_sum(hy{node_j_idx});\n        if (lane == 0) hy_partial[(((static_cast<int64_t>(partial_base) + blockIdx.z * (CHANNEL_THREADS / 32) + warp_id) * num_edges + e) * GEN_IN2_DIM) + {node_y_offset + node_j_idx}] = sum{node_j_idx};".split(
-                            "\n"
-                        )
+                        emit_warp_channel_stores([f"hy{j}" for j in range(node_d2)], "hy_partial", offset)
                     )
+                else:
+                    for node_j_idx in range(node_d2):
+                        node_lines.extend(
+                            f"        const float sum{node_j_idx} = warp_reduce_sum(hy{node_j_idx});\n        if (lane == 0) hy_partial[(((static_cast<int64_t>(partial_base) + blockIdx.z * (CHANNEL_THREADS / 32) + warp_id) * num_edges + e) * GEN_IN2_DIM) + {node_y_offset + node_j_idx}] = sum{node_j_idx};".split(
+                                "\n"
+                            )
+                        )
                 node_lines.append("    }")
             if node_need_grad_env:
                 node_lines.extend(
@@ -995,9 +1019,9 @@ def make_uvu_conv_double_bwd_source(
             for b in bucket
         )
         budget = min(256, ((live + 31) // 32) * 32)
-        min_blocks = max(1, 65536 // (block * budget))
+        min_blocks = max(1, registers_per_sm // (block * budget))
         if segmented:
-            min_blocks = max(2 if scalar_bytes == 8 else 3, 65536 // (128 * budget))
+            min_blocks = max(2 if scalar_bytes == 8 else 3, registers_per_sm // (128 * budget))
         launches.append(
             r"""if (rows > 0) lunatp_uvuconv_double_bwd_source_fp32<{bucket_id}, {t}, {block}, {min_blocks}><<<dim3(rows, {bucket_count}, {tiles}), {block}, 0, state.streams[{bucket_id}].stream()>>>(
 x.data_ptr<float>(), y.data_ptr<float>(), w.data_ptr<float>(), go.data_ptr<float>(),
@@ -1030,9 +1054,9 @@ cudaEventRecord(state.done[{bucket_id}], state.streams[{bucket_id}].stream());""
         cooperative_hgo = segmented and aligned
         hwidth = max(
             sum(int(spec["d3"]) for _, spec in paths)
-            for _, paths in group_double_bwd_dgrad_out_paths(specs)
+            for _, paths in group_double_bwd_dgrad_out_paths(specs, compact_receiver)
         )
-        scratch_tile = 16 if 128 * hwidth * scalar_bytes > 48 * 1024 else None
+        scratch_tile = 16 if 128 * hwidth * scalar_bytes > shared_limit else None
         output_specs = specs
         output_in1_dim = dims["in1_dim"]
         output_in2_dim = dims["in2_dim"]
@@ -1051,7 +1075,7 @@ cudaEventRecord(state.done[{bucket_id}], state.streams[{bucket_id}].stream());""
         for output_group_idx, (
             (output_x_offset, output_d1),
             output_raw_group_specs,
-        ) in enumerate(group_double_bwd_dgrad_out_paths(output_specs)):
+        ) in enumerate(group_double_bwd_dgrad_out_paths(output_specs, compact_receiver)):
             output_y_groups: dict[
                 tuple[int, int], list[tuple[int, dict[str, object]]]
             ] = defaultdict(list)
@@ -1652,14 +1676,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     )
 
 
-def group_double_bwd_dgrad_out_paths(specs: list[UvuPathSpec]):
-    """Bound live output accumulators while keeping every path and FP32 term."""
+def group_double_bwd_dgrad_out_paths(specs: list[UvuPathSpec], fp64=False):
+    """Bound the register footprint of receiver accumulators."""
     grouped = []
     for key, paths in group_source_input_paths(specs):
         # Reserve scratch for x/rx and their factored products. Small irreps can
         # retain more outputs without the register pressure of high-degree ones.
         _, input_components = key
-        live_output_cap = max(24, 64 - 4 * input_components)
+        live_output_cap = max(16, 40 - 3 * input_components) if fp64 else max(24, 64 - 4 * input_components)
         current = []
         live_outputs = 0
         for item in sorted(paths, key=lambda path: len(path[1]["terms"]), reverse=True):
@@ -1687,7 +1711,7 @@ def run(op, x, y, w, g, rx, ry, rw, graph, env, re, gl0, *, need_grad_env):
     split_destination = (
         graph.split_nodes and graph.max_in_degree > 3 * FORWARD_SPLIT_EDGES
         and graph.max_in_degree * x.shape[0] > 2 * graph.src.numel()
-        and x.dtype == torch.float32 and env is None and gl0 is None
+        and env is None and gl0 is None
     )
     split_args = ()
     if split_destination:
@@ -1716,6 +1740,29 @@ def run(op, x, y, w, g, rx, ry, rw, graph, env, re, gl0, *, need_grad_env):
         cache_name += "_split"
     if split_source:
         cache_name += "_source_split"
+    # An existing split already exposes independent work.
+    short_source_tiles = (
+        x.dtype == torch.float32
+        and not (split_source or split_destination)
+        and graph.src.numel() >= 8 * source_rows
+    )
+    properties = get_device_properties(x.device)
+    # When the source grid already supplies several CTAs per SM, a wider
+    # channel tile avoids extra neighbor reductions in compact programs.
+    source_channel_limit = 128
+    if short_source_tiles and source_rows < 4 * properties.multi_processor_count:
+        source_channel_limit = 32
+        cache_name += "_small_channel_tiles"
+    # Source segments already provide independent work on larger graphs.
+    small_source_grid = (
+        env is None and gl0 is None
+        and source_rows < 2 * properties.multi_processor_count
+    )
+    if small_source_grid:
+        cache_name += "_small_source_grid"
+    registers_per_sm = properties.regs_per_multiprocessor
+    shared_limit = properties.shared_memory_per_block
+    cache_name += f"_r{registers_per_sm}_s{shared_limit}"
     cached = getattr(op, cache_name, None)
     if cached is None:
         source, parts, segmented, external = make_uvu_conv_double_bwd_source(
@@ -1725,6 +1772,10 @@ def run(op, x, y, w, g, rx, ry, rw, graph, env, re, gl0, *, need_grad_env):
             need_grad_env=need_grad_env,
             split_destination=split_destination,
             split_source=split_source,
+            source_channel_limit=source_channel_limit,
+            small_source_grid=small_source_grid,
+            registers_per_sm=registers_per_sm,
+            shared_limit=shared_limit,
         )
         ext = load_tp_extension(
             (
@@ -1768,6 +1819,12 @@ def run(op, x, y, w, g, rx, ry, rw, graph, env, re, gl0, *, need_grad_env):
     )
 
     if external:
+        # Keep each path's code together unless shard work is substantial
+        # and sharing the edge and node features can reduce L2 misses.
+        interleave_receivers = split_destination and (
+            8 * (split_args[0] << split_args[1]) >= x.shape[0]
+            and 2 * (x.numel() + y.numel()) * x.element_size() > getattr(properties, "L2_cache_size", 0)
+        )
         state = get_overlap_state(op, x.device)
         current = torch.cuda.current_stream(x.device)
         state.start.record(current)
@@ -1781,7 +1838,7 @@ def run(op, x, y, w, g, rx, ry, rw, graph, env, re, gl0, *, need_grad_env):
             if env is not None and not need_grad_env:
                 cache_name += "_fixed"
             if split_destination:
-                cache_name += "_split"
+                cache_name += "_split_interleaved" if interleave_receivers else "_split"
             dgrad_extension = getattr(op, cache_name, None)
             if dgrad_extension is None:
                 source = make_uvu_conv_double_bwd_dgrad_out_source(
@@ -1790,6 +1847,7 @@ def run(op, x, y, w, g, rx, ry, rw, graph, env, re, gl0, *, need_grad_env):
                     with_env=env is not None,
                     with_re=need_grad_env,
                     split_destination=split_destination,
+                    interleave_receivers=interleave_receivers,
                 )
                 dgrad_extension = load_tp_extension(
                     (

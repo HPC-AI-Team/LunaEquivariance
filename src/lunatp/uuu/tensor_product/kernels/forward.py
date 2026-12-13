@@ -4,7 +4,8 @@ from collections.abc import Mapping
 from textwrap import indent
 import torch
 from .....utils.precision import float_literal, cuda_source_for_dtype
-from .....utils.extension import load_tp_extension
+from .....utils.extension import get_device_properties
+from ....utils.runtime import registers_per_thread
 from .utils import (
     UUU_THREADS,
     CUDA_HEADERS,
@@ -12,102 +13,94 @@ from .utils import (
     connected_path_groups,
     prepare_fused_group,
     build_uuu_groups,
+    cg_product_source,
+    load_uuu_extension,
+    make_thread_launch,
 )
 
 
-def make_source(meta: Mapping[str, object]) -> str:
-    """Generate forward kernels and their current-stream tensor binding."""
-    outputs = ["out"]
-    groups = []
-    for paths in connected_path_groups(meta["generated_specs"]):
-        fused = prepare_fused_group(0, meta.get("dtype"), paths, outputs)
-        if fused is not None:
-            groups.append(fused)
+def make_group_source(group, group_coefficients):
+    cached = group.get("cached_values", ())
+    ranges = (
+        [(offset, dim, range(dim)) for offset, dim in group["output_slices"]["out"]]
+        if group["layout"] == "fused"
+        else [(group["offset"], group["dim"], range(group["dim"]))]
+    )
+    lines = [f'if (u >= {group["channels"]}) return;']
+    lines.extend(
+        f"float out_{offset}_{c} = 0.0f;"
+        for offset, _, selected in ranges for c in selected
+    )
+
+    def load(role, offset, component, dim):
+        return f"__ldg({role} + item_{role} + {offset} + u * {dim} + {component})"
+
+    def variable(role, offset, component):
+        return f"{role}v_{offset}_{component}"
+
+    for role, offset, c, dim in sorted(cached):
+        lines.append(f"const float {variable(role, offset, c)} = {load(role, offset, c, dim)};")
+    for spec in group["specs"]:
+        terms = spec["terms"]
+        if not terms:
             continue
-        groups.extend(build_uuu_groups({**meta, "generated_specs": paths}, outputs))
-    bodies = []
-    for group in groups:
-        lines = [f"""if (u >= {group["channels"]}) return;"""]
-        if group["layout"] == "fused":
-            for offset, dim in group["output_slices"]["out"]:
-                for component in range(dim):
-                    lines.append(f"float out_{offset}_{component} = 0.0f;")
-            for role in ("x", "y"):
-                for value_role, offset, component, dim in sorted(
-                    group["cached_values"]
-                ):
-                    if value_role != role:
-                        continue
-                    lines.append(
-                        f"const float {role}v_{offset}_{component} = __ldg({role} + item_{role} + {offset} + u * {dim} + {component});"
-                    )
-            for spec in group["specs"]:
-                lines.append("{")
-                components = [
-                    sorted({term[axis] for term in spec["terms"]}) for axis in range(3)
-                ]
-                weight = (
-                    f"""__ldg(weight + item_w + {spec["weight_offset"]} + u)"""
-                    if spec["has_weight"]
-                    else "1.0f"
-                )
-                lines.append(f"    const float wv = {weight};")
-                for k in components[2]:
-                    lines.append(f"    float q0_{k} = 0.0f;")
-                for i, j, k, coefficient in spec["terms"]:
-                    lines.append(
-                        f"""    q0_{k} = fmaf({float_literal(coefficient)}, xv_{spec["x_offset"]}_{i} * yv_{spec["y_offset"]}_{j}, q0_{k});"""
-                    )
-                for k in components[2]:
-                    accumulator = f"""out_{spec["out_offset"]}_{k}"""
-                    lines.append(
-                        f"    {accumulator} = fmaf(q0_{k}, wv, {accumulator});"
-                    )
-                lines.append("}")
-            for offset, dim in group["output_slices"]["out"]:
-                for component in range(dim):
-                    lines.append(
-                        f"out_out[item_g + {offset} + u * {dim} + {component}] = out_{offset}_{component};"
-                    )
+        lines.append("{")
+        components = [sorted({term[axis] for term in terms}) for axis in range(3)]
+        for axis, role in enumerate(("x", "y")):
+            offset, dim = spec[f"{role}_offset"], spec[f"d{axis + 1}"]
+            for c in components[axis]:
+                key = (role, offset, c, dim)
+                if key in cached:
+                    continue
+                lines.append(f"    const float {variable(role, offset, c)} = {load(*key)};")
+        weight = f'__ldg(weight + item_w + {spec["weight_offset"]} + u)' if spec["has_weight"] else "1.0f"
+        lines.append(f"    const float wv = {weight};")
+        lines.extend(f"    float q0_{k} = 0.0f;" for k in components[2])
+        if group_coefficients:
+            lines.extend(cg_product_source(
+                terms, (("x", "y"),), lambda k: f"q0_{k}",
+                lambda role, c: variable(role, spec[f"{role}_offset"], c),
+                "    ",
+            ))
         else:
-            dim = group["dim"]
-            for component in range(dim):
-                lines.append(f"float out{component} = 0.0f;")
-            for spec in group["specs"]:
-                lines.append("{")
-                components = [
-                    sorted({term[axis] for term in spec["terms"]}) for axis in range(3)
-                ]
-                for role, offset, width, axis in (
-                    ("x", spec["x_offset"], spec["d1"], 0),
-                    ("y", spec["y_offset"], spec["d2"], 1),
-                ):
-                    for component in components[axis]:
-                        lines.append(
-                            f"    const float {role}v{component} = __ldg({role} + item_{role} + {offset} + u * {width} + {component});"
-                        )
-                weight = (
-                    f"""__ldg(weight + item_w + {spec["weight_offset"]} + u)"""
-                    if spec["has_weight"]
-                    else "1.0f"
-                )
-                lines.append(f"    const float wv = {weight};")
-                lines.append("    {")
-                for k in components[2]:
-                    lines.append(f"        float q0_{k} = 0.0f;")
-                for i, j, k, coefficient in spec["terms"]:
-                    lines.append(
-                        f"        q0_{k} = fmaf({float_literal(coefficient)}, xv{i} * yv{j}, q0_{k});"
-                    )
-                for k in components[2]:
-                    lines.append(f"        out{k} = fmaf(q0_{k}, wv, out{k});")
-                lines.append("    }")
-                lines.append("}")
-            for component in range(dim):
-                lines.append(
-                    f"""out_out[item_g + {group["offset"]} + u * {dim} + {component}] = out{component};"""
-                )
-        bodies.append("\n".join(lines))
+            for i, j, k, coefficient in terms:
+                left = variable("x", spec["x_offset"], i)
+                right = variable("y", spec["y_offset"], j)
+                lines.append(f"    q0_{k} = fmaf({float_literal(coefficient)}, {left} * {right}, q0_{k});")
+        for k in components[2]:
+            out = f'out_{spec["out_offset"]}_{k}'
+            lines.append(f"    {out} = fmaf(q0_{k}, wv, {out});")
+        lines.append("}")
+    for offset, dim, selected in ranges:
+        for c in selected:
+            lines.append(f"out_out[item_g + {offset} + u * {dim} + {c}] = out_{offset}_{c};")
+    return "\n".join(lines)
+
+
+def forward_groups(meta, register_budget):
+    dtype = meta.get("dtype", torch.float32)
+    for paths in connected_path_groups(meta["generated_specs"]):
+        fused = prepare_fused_group(0, dtype, paths, ("out",), register_budget=register_budget)
+        if fused is not None:
+            yield fused
+        else:
+            yield from build_uuu_groups({**meta, "generated_specs": paths}, ("out",))
+
+
+def make_source(
+    meta: Mapping[str, object], *, register_budget, group_coefficients=False, specialize=True,
+) -> str:
+    """Generate forward kernels and their current-stream tensor binding."""
+    groups = list(forward_groups(meta, register_budget))
+    specialize = specialize and meta.get("dtype") is not torch.float64
+    widths = {group["channels"] for group in groups}
+    wide_tile = specialize and len(widths) == 1 and min(widths) >= 32
+    bodies = [
+        make_group_source(
+            group, not wide_tile and (group_coefficients or bool(group.get("cached_values"))),
+        )
+        for group in groups
+    ]
     entry = f"""lunatp_uuu_fwd_{meta["weight_mode"]}_fp32"""
     kernel = "lunatp_uuu_fwd_fp32"
     # Scopes bound path-local register lifetimes even in long grouped path lists.
@@ -118,7 +111,18 @@ def make_source(meta: Mapping[str, object]) -> str:
             + "\n".join("    " + line for line in body.splitlines())
             + "\n    break;\n}"
         )
-    index, grid, constants = make_channel_schedule(groups, cases)
+    # Expensive angular groups benefit from more than one warp per CTA
+    # once the work can fill an SM-wide wave.
+    heavy_rows = max(sum(len(spec["terms"]) for spec in group["specs"]) for group in groups) >= 4 * UUU_THREADS
+    index, grid, constants = make_channel_schedule(groups, cases, heavy_rows=heavy_rows)
+    if specialize:
+        index = index.replace("blockDim.x", "BlockThreads")
+    kernel_template = "template<int BlockThreads>\n" if specialize else ""
+    block_threads = "BlockThreads" if specialize else "GEN_THREADS"
+    launch = make_thread_launch(
+        kernel, "x.data_ptr<float>(), y.data_ptr<float>(), weight.data_ptr<float>(), out.data_ptr<float>(), num_items",
+        UUU_THREADS, specialize,
+    )
     slices = {
         (spec["out_offset"], spec["channels"] * spec["d3"])
         for spec in meta["generated_specs"]
@@ -127,11 +131,10 @@ def make_source(meta: Mapping[str, object]) -> str:
         "zeros" if sum(span for _, span in slices) != meta["out_dim"] else "empty"
     )
     allocation_source = (
-        f"auto out = torch::{initialize}({{num_items, GEN_OUT_DIM}}, x.options());"
+        f"auto out = at::{initialize}({{num_items, GEN_OUT_DIM}}, x.options());"
     )
-    weight_item = (
-        "0" if meta["weight_mode"] == "shared" else "int64_t(n) * GEN_WEIGHT_NUMEL"
-    )
+    row, offset_type = ("int64_t(n)", "int64_t") if wide_tile else ("n", "Index")
+    weight_item = "0" if meta["weight_mode"] == "shared" else f"{row} * GEN_WEIGHT_NUMEL"
     case_source = indent("\n".join(cases), "        ")
     headers = CUDA_HEADERS
     source = r"""
@@ -146,24 +149,23 @@ constexpr int GEN_WEIGHT_NUMEL = {weight_numel};
 constexpr int GEN_THREADS = {UUU_THREADS};
 {constants}
 
-__global__ __launch_bounds__(GEN_THREADS, 4)
+{kernel_template}__global__ __launch_bounds__({block_threads}, 4)
 void {kernel}(
     const float* __restrict__ x, const float* __restrict__ y,
     const float* __restrict__ weight, float* __restrict__ out_out,
     int64_t num_items) {{
     {index}
-    const int64_t item_x = int64_t(n) * GEN_IN1_DIM;
-    const int64_t item_y = int64_t(n) * GEN_IN2_DIM;
-    const int64_t item_g = int64_t(n) * GEN_OUT_DIM;
-    const int64_t item_w = {weight_item};
-    const int64_t item_partial = int64_t(n) * GEN_WEIGHT_NUMEL;
+    const {offset_type} item_x = {row} * GEN_IN1_DIM;
+    const {offset_type} item_y = {row} * GEN_IN2_DIM;
+    const {offset_type} item_g = {row} * GEN_OUT_DIM;
+    const {offset_type} item_w = {weight_item};
     switch (group) {{
 {case_source}
         default: break;
     }}
 }}
 
-torch::Tensor {entry}(torch::Tensor x, torch::Tensor y, torch::Tensor weight) {{
+at::Tensor {entry}(at::Tensor x, at::Tensor y, at::Tensor weight) {{
     c10::cuda::CUDAGuard guard(x.device());
     const int64_t num_items = x.size(0);
     {allocation_source}
@@ -172,8 +174,7 @@ torch::Tensor {entry}(torch::Tensor x, torch::Tensor y, torch::Tensor weight) {{
     }}
     {grid}
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
-    {kernel}<<<grid, GEN_THREADS, 0, stream>>>(
-        x.data_ptr<float>(), y.data_ptr<float>(), weight.data_ptr<float>(), out.data_ptr<float>(), num_items);
+    {launch}
 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
@@ -190,7 +191,12 @@ torch::Tensor {entry}(torch::Tensor x, torch::Tensor y, torch::Tensor weight) {{
         UUU_THREADS=UUU_THREADS,
         constants=constants,
         kernel=kernel,
+        kernel_template=kernel_template,
+        block_threads=block_threads,
+        launch=launch,
         index=index,
+        row=row,
+        offset_type=offset_type,
         weight_item=weight_item,
         case_source=case_source,
         entry=entry,
@@ -199,12 +205,12 @@ torch::Tensor {entry}(torch::Tensor x, torch::Tensor y, torch::Tensor weight) {{
     )
     source += r"""PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     cudaFuncAttributes attributes;
-    const auto status = cudaFuncGetAttributes(&attributes, {kernel});
+    const auto status = cudaFuncGetAttributes(&attributes, {kernel_ref});
     TORCH_CHECK(status == cudaSuccess, "UUU first kernel initialization: ", cudaGetErrorString(status));
     m.def("{entry}", &{entry}, "UUU fwd {weight_mode} weights (CUDA)");
 }}
 """.format(
-        kernel=kernel, entry=entry, weight_mode=meta["weight_mode"]
+        kernel_ref=f"{kernel}<{UUU_THREADS}>" if specialize else kernel, entry=entry, weight_mode=meta["weight_mode"]
     )
     return cuda_source_for_dtype(source, meta.get("dtype", torch.float32))
 
@@ -212,17 +218,28 @@ torch::Tensor {entry}(torch::Tensor x, torch::Tensor y, torch::Tensor weight) {{
 def run(op, x, edge_attr, weight):
     if not op.meta["generated_specs"]:
         return x.new_zeros((x.shape[0], op.meta["out_dim"]))
-    key = (0, True, False)
+    props = get_device_properties(x.device)
+    arch = f"{props.major}{props.minor}"
+    work = x.shape[0] * op.meta["max_channels"]
+    group_coefficients = work <= 2 * props.multi_processor_count * UUU_THREADS
+    # Once a full resident grid is available, the throughput schedule
+    # amortizes address calculations and benefits from grouped coefficients.
+    specialize = (
+        op.compute_dtype is torch.float32
+        and work < props.multi_processor_count * props.max_threads_per_multi_processor
+    )
+    key = x.device, 0, group_coefficients, specialize
     launch = op.kernels.get(key)
     if launch is None:
         dtype_name = "fp64" if op.compute_dtype is torch.float64 else "fp32"
         name = f"lunatp_uuu_fwd_{op.weight_mode}_{dtype_name}"
-        extension = load_tp_extension(
-            name,
-            make_source(op.meta),
-            max_channels=op.meta["max_channels"],
-            index_bits=op.index_bits,
+        # Leave space for pointers and index arithmetic in the four-CTA schedule.
+        register_budget = max(0, registers_per_thread(props, UUU_THREADS, 4) - 16)
+        source = make_source(
+            op.meta, register_budget=register_budget, group_coefficients=group_coefficients,
+            specialize=specialize,
         )
+        extension = load_uuu_extension(name, source, op.compute_dtype, arch, op.index_bits)
         launch = getattr(extension, name)
         op.kernels[key] = launch
     return launch(x, edge_attr, weight)

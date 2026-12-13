@@ -28,7 +28,7 @@ from .uvw.tensor_product.kernels.utils import build_uvw_metadata
 from .uvw.convolution.ops import lunatp_uvw_conv_func
 from .uvw.convolution.kernels.utils import (
     FORWARD_SPLIT_CHANNELS, BACKWARD_NEIGHBOR_SPLITS,
-    NODE_NEIGHBOR_SPLITS, reset_launch_caches, get_uvw_conv_backward_grid_tasks,
+    NODE_NEIGHBOR_SPLITS, get_uvw_conv_backward_grid_tasks,
     get_uvw_conv_tr_grid_tasks,
 )
 
@@ -329,8 +329,6 @@ class LunaTPUVW:
         self.wide_forward = all(
             spec["out_channels"] >= 128 for spec in self.meta["generated_specs"]
         )
-        self.arch = None
-        self.arch_device = -1
         self.kernels = {}
         self._torch_config = compiled_operator_config(self)
 
@@ -384,12 +382,11 @@ class LunaTPUVWConv:
                 f"UVW convolution requires float32 or float64, got {self.compute_dtype}"
             )
         self.dtype_tag = "fp64" if self.compute_dtype == torch.float64 else "fp32"
-        self.arch = None
-        self.arch_device = -1
 
         self.meta = build_uvw_metadata(official_tp, self.compute_dtype)
         self.weight_mode = self.meta["weight_mode"]
         configure_indexing(self, self.meta, "uvw_conv", index_bits)
+        self.forward_node_limit = self.index_node_limit
         if self.weight_mode != "shared":
             # Node partitions can exhaust the launch grid before feature offsets.
             specs = self.meta["generated_specs"]
@@ -406,11 +403,14 @@ class LunaTPUVWConv:
             node_tasks = max(forward_tasks, get_uvw_conv_backward_grid_tasks(self.meta), 1)
             edge_tasks = get_uvw_conv_tr_grid_tasks(self.meta)
             self.index_edge_limit = min(self.index_edge_limit, ((1 << 31) - 1) // edge_tasks)
+            self.forward_node_limit = min(
+                self.forward_node_limit, ((1 << 31) - 1) // max(forward_tasks, 1),
+            )
             self.index_node_limit = min(self.index_node_limit, ((1 << 31) - 1) // node_tasks)
             self.wide_node_limit = min(self.wide_node_limit, ((1 << 63) - 1024) // node_tasks)
             self.wide_edge_limit = min(
                 self.wide_edge_limit,
                 ((1 << 63) - 1024) // max(edge_tasks, NODE_NEIGHBOR_SPLITS, BACKWARD_NEIGHBOR_SPLITS),
             )
-        reset_launch_caches(self)
+        self._device_kernels = {}
         self._torch_config = compiled_operator_config(self)

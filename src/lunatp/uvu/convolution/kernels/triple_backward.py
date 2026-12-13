@@ -7,9 +7,14 @@ from math import gcd
 import torch
 from ....utils.cg import weight_channel_offset
 from .....utils.precision import float_literal, cuda_source_to_fp64
-from .....utils.extension import load_tp_extension
-from ....utils.runtime import get_overlap_state
-from ....utils.layout import UvuPathSpec, build_signed_ij_classes, l0_feature_layout
+from .....utils.extension import get_cuda_arch, get_device_properties, load_tp_extension
+from ....utils.runtime import get_overlap_state, registers_per_thread
+from ....utils.layout import (
+    UvuPathSpec,
+    build_signed_ij_classes,
+    group_forward_paths,
+    l0_feature_layout,
+)
 from .utils import (
     UVU_CONV_TRIPLE_BWD_SOURCE_COMPONENT_LIMIT,
     add_optional_arguments,
@@ -93,6 +98,221 @@ def emit_raw_l0_contractions(
     lines.append(f"{indent}}}")
 
 
+def emit_hgo_cases(
+    specs, output_groups, *, in1_dim, in2_dim, out_dim, weight_numel,
+    scalar_bytes, with_l0, with_env, need_grad_env, split_destination=False,
+):
+    need_grad_env = with_env and need_grad_env
+    _, output_overlap = flat_coverage(specs, out_dim, "out_offset", "d3")
+    receiver_bounds = "const Index begin = rowptr[t];\n    const Index end = rowptr[t + 1];"
+    if split_destination:
+        receiver_bounds = (
+            f"const Index begin = rowptr[t] + Index(edge_part) * {FORWARD_SPLIT_EDGES};\n"
+            f"    const Index end = split_node ? min(rowptr[t + 1], begin + {FORWARD_SPLIT_EDGES}) : rowptr[t + 1];\n"
+            "    if (begin >= end && edge_part) break;"
+        )
+    output_cases = []
+    for output_group_idx, ((output_x_offset, output_d1), output_raw_specs) in enumerate(output_groups):
+        output_channels = {
+            int(output_spec["channels"]) for _, output_spec in output_raw_specs
+        }
+        if len(output_channels) != 1:
+            raise ValueError(
+                "each triple backward hgo group must have one channel width"
+            )
+        output_channel_count = output_channels.pop()
+        output_y_groups: dict[tuple[int, int], list[tuple[int, dict[str, object]]]] = (
+            defaultdict(list)
+        )
+        for output_path_idx, output_spec in output_raw_specs:
+            output_y_groups[
+                (int(output_spec["y_offset"]), int(output_spec["d2"]))
+            ].append((output_path_idx, output_spec))
+        output_ordered_specs = sorted(
+            output_raw_specs, key=lambda path: len(path[1]["terms"]), reverse=True
+        )
+        output_lines = [
+            f"case {output_group_idx}: {{",
+            f"    if (u >= {output_channel_count}) break;",
+        ]
+        for output_path_idx, output_spec in output_ordered_specs:
+            for output_k_idx in range(int(output_spec["d3"])):
+                output_lines.append(
+                    f"    float acc_p{output_path_idx}_{output_k_idx} = 0.0f;"
+                )
+        output_lines.extend(
+            r"""    {receiver_bounds}
+    {edge_loop}
+        const Index x_base = Index(s) * {in1_dim} + {x_offset} + u * {d1};
+        const Index y_base = e * {in2_dim};
+        const Index weight_base = e * {weight_numel};""".format(
+                receiver_bounds=receiver_bounds,
+                edge_loop=(
+                    "        for (Index e = begin; e < end; ++e) {\n"
+                    "        const int s = __ldg(src + e);"
+                ),
+                in1_dim=in1_dim,
+                x_offset=output_x_offset,
+                d1=output_d1,
+                in2_dim=in2_dim,
+                weight_numel=weight_numel,
+            ).split("\n")
+        )
+        for output_i_idx in range(output_d1):
+            output_lines.extend(
+                r"""        const float x{i} = __ldg(x + x_base + {i});
+        const float rx{i} = __ldg(rx + x_base + {i});
+        const float sx{i} = __ldg(sx + x_base + {i});""".format(i=output_i_idx).split("\n")
+            )
+        if with_env:
+            output_lines.append(f"    const float env_e = __ldg(env + e);")
+            if need_grad_env:
+                output_lines.extend(r"""        const float re_e = re ? __ldg(re + e) : 0.0f;
+        const float se_e = se ? __ldg(se + e) : 0.0f;""".split("\n"))
+        for (output_y_offset, output_d2), output_group_specs in sorted(
+            output_y_groups.items(),
+            key=lambda group: sum(len(spec["terms"]) for _, spec in group[1]),
+            reverse=True,
+        ):
+            output_lines.append("    {")
+            for output_j_idx in range(output_d2):
+                output_j_abs = output_y_offset + output_j_idx
+                output_lines.extend(
+                    r"""        const float y{j} = __ldg(y + y_base + {j_abs});
+        const float ry{j} = __ldg(ry + y_base + {j_abs});
+        const float sy{j} = __ldg(sy + y_base + {j_abs});""".format(
+                        j=output_j_idx, j_abs=output_j_abs
+                    ).split("\n")
+                )
+            for output_path_idx, output_spec in sorted(
+                output_group_specs, key=lambda path: len(path[1]["terms"]), reverse=True
+            ):
+                output_weight_offset = int(output_spec["weight_offset"])
+                output_terms = list(output_spec["terms"])
+                output_lines.extend(
+                    r"""        {{
+            const float w = __ldg(weight + weight_base + {weight_offset} + {weight_channel_offset});
+            const float rw_value = __ldg(rw + weight_base + {weight_offset} + {weight_channel_offset});
+            const float sw_value = __ldg(sw + weight_base + {weight_offset} + {weight_channel_offset});""".format(
+                        weight_offset=output_weight_offset,
+                        weight_channel_offset=weight_channel_offset(output_spec),
+                    ).split("\n")
+                )
+                if with_env:
+                    output_lines[-3:] = emit_triple_bwd_env_weight_loads(
+                        output_weight_offset,
+                        need_grad_env=need_grad_env,
+                        channel=weight_channel_offset(output_spec),
+                    )
+                if with_l0 and int(output_spec["d3"]) == 1:
+                    output_lines.append("        float scalar_value = 0.0f;")
+                output_scalar_first = True
+                for output_class_idx, output_signature_class in enumerate(
+                    build_signed_ij_classes(
+                        output_terms,
+                        spec_y_offset=output_y_offset,
+                        y_name_base=output_y_offset,
+                    )
+                ):
+                    output_representative = output_signature_class.members[0]
+
+                    output_i_idx = output_representative.i_idx
+                    output_j_idx = output_representative.j_name
+                    output_extra = (
+                        f" + cross_weight * x{output_i_idx} * y{output_j_idx}"
+                        if need_grad_env
+                        else ""
+                    )
+                    if scalar_bytes == 8 and output_d1 < output_d2:
+                        output_mixed_product_value = (
+                            f"ry{output_j_idx} * (sx{output_i_idx} * w + x{output_i_idx} * sw_value) + sy{output_j_idx} * (rx{output_i_idx} * w + x{output_i_idx} * rw_value) + y{output_j_idx} * (sx{output_i_idx} * rw_value + rx{output_i_idx} * sw_value)"
+                            + output_extra
+                        )
+                    else:
+                        output_mixed_product_value = (
+                            f"sx{output_i_idx} * (ry{output_j_idx} * w + y{output_j_idx} * rw_value) + rx{output_i_idx} * (sy{output_j_idx} * w + y{output_j_idx} * sw_value) + x{output_i_idx} * (sy{output_j_idx} * rw_value + ry{output_j_idx} * sw_value)"
+                            + output_extra
+                        )
+                    output_lines.append(
+                        f"        float p{output_class_idx} = {output_mixed_product_value};"
+                    )
+                    for output_member in output_signature_class.members[1:]:
+                        output_op = "+=" if output_member.relative_sign > 0 else "-="
+                        output_i_idx = output_member.i_idx
+                        output_j_idx = output_member.j_name
+                        output_extra = (
+                            f" + cross_weight * x{output_i_idx} * y{output_j_idx}"
+                            if need_grad_env
+                            else ""
+                        )
+                        if scalar_bytes == 8 and output_d1 < output_d2:
+                            output_mixed_product_value = (
+                                f"ry{output_j_idx} * (sx{output_i_idx} * w + x{output_i_idx} * sw_value) + sy{output_j_idx} * (rx{output_i_idx} * w + x{output_i_idx} * rw_value) + y{output_j_idx} * (sx{output_i_idx} * rw_value + rx{output_i_idx} * sw_value)"
+                                + output_extra
+                            )
+                        else:
+                            output_mixed_product_value = (
+                                f"sx{output_i_idx} * (ry{output_j_idx} * w + y{output_j_idx} * rw_value) + rx{output_i_idx} * (sy{output_j_idx} * w + y{output_j_idx} * sw_value) + x{output_i_idx} * (sy{output_j_idx} * rw_value + ry{output_j_idx} * sw_value)"
+                                + output_extra
+                            )
+                        output_lines.append(
+                            f"        p{output_class_idx} {output_op} {output_mixed_product_value};"
+                        )
+                    for _, _, output_k_idx, output_coeff in output_representative.terms:
+                        output_lines.append(
+                            f"        acc_p{output_path_idx}_{int(output_k_idx)} += {float_literal(float(output_coeff))} * p{output_class_idx};"
+                        )
+                        if with_l0 and int(output_spec["d3"]) == 1:
+                            output_scalar_op = "=" if output_scalar_first else "+="
+                            output_lines.append(
+                                f"        scalar_value {output_scalar_op} {float_literal(float(output_coeff))} * p{output_class_idx};"
+                            )
+                            output_scalar_first = False
+                if with_l0 and int(output_spec["d3"]) == 1:
+                    output_offsets, output_width = l0_feature_layout(specs)
+                    if with_env:
+                        output_lines.append("        scalar_value = 0.0f;")
+                        for output_i, output_j, output__k, output_coeff in output_spec[
+                            "terms"
+                        ]:
+                            output_lines.append(
+                                f"        scalar_value += {float_literal(float(output_coeff))} * (sx{output_i} * (ry{output_j} * raw_w + y{output_j} * raw_rw) + rx{output_i} * (sy{output_j} * raw_w + y{output_j} * raw_sw) + x{output_i} * (sy{output_j} * raw_rw + ry{output_j} * raw_sw));"
+                            )
+                    if "l0_path" in output_spec:
+                        output_pointer = f"hl0 + Index(e) * {output_width} + {output_offsets[output_path_idx]} + u"
+                        output_lines.append(
+                            "                if (hl0) "
+                            + f"atomicAdd({output_pointer}, scalar_value);"
+                        )
+                    else:
+                        output_lines.append(
+                            f"        if (hl0) hl0[Index(e) * {output_width} + {output_offsets[output_path_idx]} + u] = scalar_value;"
+                        )
+                output_lines.append("    }")
+            output_lines.append("    }")
+        output_lines.append("}")
+        output_lines.append(f"const Index dgo_base = Index(t) * {out_dim};")
+        for output_path_idx, output_spec in output_ordered_specs:
+            output_out_offset = int(output_spec["out_offset"])
+            output_d3 = int(output_spec["d3"])
+            for output_k_idx in range(output_d3):
+                output_address = (
+                    f"dgo_base + {output_out_offset} + u * {output_d3} + {output_k_idx}"
+                )
+                output_value = f"acc_p{output_path_idx}_{output_k_idx}"
+                if output_overlap:
+                    output_lines.append(
+                        f"atomicAdd(dgo + {output_address}, {output_value});"
+                    )
+                else:
+                    if split_destination:
+                        output_lines.append(f"if (split_node) atomicAdd(dgo + {output_address}, {output_value}); else")
+                    output_lines.append(f"dgo[{output_address}] = {output_value};")
+        output_lines.extend(["break;", "}"])
+        output_cases.append("\n".join(output_lines))
+    return "\n".join(output_cases)
+
+
 def make_uvu_conv_triple_bwd_source_edge_source(
     specs: list[UvuPathSpec],
     *,
@@ -100,15 +320,28 @@ def make_uvu_conv_triple_bwd_source_edge_source(
     in2_dim: int,
     out_dim: int,
     weight_numel: int,
+    shared_limit: int,
+    output_register_values: int,
     scalar_bytes: int = 4,
     with_l0: bool = False,
     with_env: bool = False,
     need_grad_env: bool = True,
     split_destination: bool = False,
+    tile_output: bool = True,
+    source_edge_workers: int = 1,
 ) -> tuple[str, int, int]:
     """Generate the source/edge gradient schedule used by small programs."""
     need_grad_env = with_env and need_grad_env
     groups = group_source_input_paths(specs)
+    # Both source sums must fit the shared reduction budget.
+    source_bytes = (
+        2 * max(d1 for (_, d1), _ in groups) * 32 * source_edge_workers * torch.float64.itemsize
+    )
+    if (
+        any(int(spec["channels"]) % 32 for spec in specs)
+        or source_bytes > 2 * shared_limit // 3
+    ):
+        source_edge_workers = 1
     schedules: list[tuple[int, int]] = []
     partial_bases: dict[int, int] = {}
     partial_count = 0
@@ -134,6 +367,7 @@ def make_uvu_conv_triple_bwd_source_edge_source(
         partial_bases[group_idx] = partial_count
         partial_count += channel_tiles * (threads // 32)
         schedules.append((threads, channel_tiles))
+    source_edge_workers = min(source_edge_workers, max(128 // threads for threads, _ in schedules))
 
     partition_count = min(
         max(2, (sum(d1 for (_, d1), _ in groups) + 7) // 8),
@@ -271,17 +505,42 @@ def make_uvu_conv_triple_bwd_source_edge_source(
             source_edge_branch_idx = (
                 source_edge_task_idx if split_source_partials else source_edge_group_idx
             )
+            columns = schedules[source_edge_group_idx][0]
+            workers = min(source_edge_workers, max(1, 128 // columns))
+            block_threads = columns * workers
+            state_in_shared = (
+                scalar_bytes == 8 and workers > 1 and emit_source_grads
+                and not (with_env or with_l0)
+                and max(
+                    9 * (source_edge_d1 + int(spec["d2"])) + 2 * int(spec["d3"])
+                    for _, spec in source_edge_group_specs
+                ) >= 144
+            )
             source_edge_lines = [
                 f"case {source_edge_branch_idx}: {{",
                 f"    if (u >= {source_edge_channels}) break;",
             ]
+            if state_in_shared:
+                # Preserve long-lived sums in the same slots used for the row-end reduction.
+                source_edge_lines.append(
+                    f"__shared__ volatile float sums[{2 * source_edge_d1 * block_threads}];"
+                )
+            dx, drx = (
+                [
+                    f"sums[{(plane * source_edge_d1 + i) * block_threads} + threadIdx.x]"
+                    if state_in_shared else f"{name}{i}"
+                    for i in range(source_edge_d1)
+                ]
+                for plane, name in enumerate(("dx", "drx"))
+            )
+            accumulator_type = "" if state_in_shared else "float "
             for source_component_idx in range(source_edge_d1):
                 source_edge_lines.extend(
                     [
                         *(
                             [
-                                f"    float dx{source_component_idx} = 0.0f;",
-                                f"    float drx{source_component_idx} = 0.0f;",
+                                f"    {accumulator_type}{dx[source_component_idx]} = 0.0f;",
+                                f"    {accumulator_type}{drx[source_component_idx]} = 0.0f;",
                             ]
                             if emit_source_grads
                             else []
@@ -298,7 +557,7 @@ def make_uvu_conv_triple_bwd_source_edge_source(
                     ]
                 )
             source_edge_lines.extend(
-                r"""    for (Index p = begin; p < end; ++p) {{
+                r"""    for (Index p = {first_edge}; p < end; {next_edge}) {{
 {edge_index}
         const Index y_base = e * {in2_dim};
         const Index weight_base = e * {weight_numel};
@@ -307,6 +566,8 @@ def make_uvu_conv_triple_bwd_source_edge_source(
                         textwrap.indent("            const Index e = edge_ids_by_src[p];\n"
                         "    const int d = __ldg(dst + e);", '    ')
                     ),
+                    first_edge="begin + edge_worker" if workers > 1 else "begin",
+                    next_edge=f"p += {workers}" if workers > 1 else "++p",
                     in2_dim=source_edge_in2_dim,
                     weight_numel=source_edge_weight_numel,
                     out_dim=source_edge_out_dim,
@@ -524,11 +785,13 @@ dry{j} {op} ((sx{i} * w + x{i} * sw_value) * {q} + x{i} * w * {qs});""".format(
                                     ).split("\n")
                                 )
                             source_edge_lines.extend(
-                                r"""            dx{i} += rw_value * x_mix{i} + sw_value * x_ryq{i} + w * x_ryqs{i};
-            drx{i} += w * x_mix{i} + sw_value * x_yq{i};
+                                r"""            {dx} += rw_value * x_mix{i} + sw_value * x_ryq{i} + w * x_ryqs{i};
+            {drx} += w * x_mix{i} + sw_value * x_yq{i};
             dw_value += rx{i} * x_mix{i} + sx{i} * x_ryq{i} + x{i} * x_ryqs{i};
             drw_value += x{i} * x_mix{i} + sx{i} * x_yq{i};""".format(
-                                    i=source_component_idx
+                                    i=source_component_idx,
+                                    dx=dx[source_component_idx],
+                                    drx=drx[source_component_idx],
                                 ).split("\n")
                             )
                             if source_edge_need_grad_env:
@@ -635,13 +898,14 @@ dry{j} {op} ((sx{i} * w + x{i} * sw_value) * {q} + x{i} * w * {qs});""".format(
                         r"""    const float dy_sum{j} = warp_reduce_sum(dy{j}{reduction_tail});
     const float dry_sum{j} = warp_reduce_sum(dry{j}{reduction_tail});
     if (lane == 0) {{
-        const int64_t partial = static_cast<int64_t>({edge_partial_base}) + blockIdx.z * (blockDim.x >> 5) + warp_id;
+        const int64_t partial = static_cast<int64_t>({edge_partial_base}) + blockIdx.z * ({channel_threads} >> 5) + warp_id;
         const int64_t offset = (partial * num_edges + e) * GEN_IN2_DIM + {j_abs};
         dy_partial[offset] = dy_sum{j};
         dry_partial[offset] = dry_sum{j};
 }}""".format(
                             j=edge_component_idx,
                             reduction_tail=source_edge_warp_tail,
+                            channel_threads=str(columns) if workers > 1 else "blockDim.x",
                             edge_partial_base=source_edge_partial_bases[
                                 source_edge_group_idx
                             ],
@@ -658,18 +922,36 @@ dry{j} {op} ((sx{i} * w + x{i} * sw_value) * {q} + x{i} * w * {qs});""".format(
                     r"""    const float de_sum = warp_reduce_sum(de_value{reduction_tail});
     const float dre_sum = warp_reduce_sum(dre_value{reduction_tail});
     if (lane == 0) {{
-        const Index part = {env_base} + blockIdx.z * (blockDim.x >> 5) + warp_id;
+        const Index part = {env_base} + blockIdx.z * ({channel_threads} >> 5) + warp_id;
         de_partial[Index(e) * GEN_ENV_PARTS + part] = de_sum;
         dre_partial[Index(e) * GEN_ENV_PARTS + part] = dre_sum;
 }}""".format(
                         reduction_tail=source_edge_warp_tail,
+                        channel_threads=str(columns) if workers > 1 else "blockDim.x",
                         env_base=source_edge_env_base,
                     ).split("\n")
                 )
             source_edge_lines.append("}")
+            if workers > 1 and emit_source_grads:
+                if not state_in_shared:
+                    source_edge_lines.append(f"__shared__ float sums[{2 * source_edge_d1 * block_threads}];")
+                    for i in range(source_edge_d1):
+                        source_edge_lines += [
+                            f"sums[{i * block_threads} + threadIdx.x] = dx{i};",
+                            f"sums[{(source_edge_d1 + i) * block_threads} + threadIdx.x] = drx{i};",
+                        ]
+                source_edge_lines += ["__syncthreads();", "if (edge_worker != 0) break;"]
             for source_component_idx in range(
                 source_edge_d1 if emit_source_grads else 0
             ):
+                i = source_component_idx
+                dx_total, drx_total = dx[i], drx[i]
+                if workers > 1:
+                    dx_total, drx_total = (
+                        " + ".join(f"sums[{slot * block_threads + peer * columns} + threadIdx.x]"
+                                   for peer in range(workers))
+                        for slot in (i, source_edge_d1 + i)
+                    )
                 source_grad_feature = f"{source_edge_x_offset} + u * {source_edge_d1} + {source_component_idx}"
                 source_partial_offset = (
                     f"(static_cast<int64_t>(segment_idx) * GEN_NODE_PARTS + {source_partial_idx})"
@@ -678,8 +960,8 @@ dry{j} {op} ((sx{i} * w + x{i} * sw_value) * {q} + x{i} * w * {qs});""".format(
                 )
                 source_edge_lines.extend(
                     [
-                        f"dx_partial[{source_partial_offset} * GEN_IN1_DIM + {source_grad_feature}] = dx{source_component_idx};",
-                        f"drx_partial[{source_partial_offset} * GEN_IN1_DIM + {source_grad_feature}] = drx{source_component_idx};",
+                        f"dx_partial[{source_partial_offset} * GEN_IN1_DIM + {source_grad_feature}] = {dx_total};",
+                        f"drx_partial[{source_partial_offset} * GEN_IN1_DIM + {source_grad_feature}] = {drx_total};",
                     ]
                 )
             source_edge_lines.extend(["break;", "}"])
@@ -688,230 +970,26 @@ dry{j} {op} ((sx{i} * w + x{i} * sw_value) * {q} + x{i} * w * {qs});""".format(
         role_branches.append(role_source)
     source_branches = "\n    }\nswitch (task) {\n".join(role_branches)
 
-    output_specs = specs
-    output_in1_dim = in1_dim
-    output_in2_dim = in2_dim
-    output_out_dim = out_dim
-    output_weight_numel = weight_numel
-    output_scalar_bytes = scalar_bytes
-    output_with_l0 = with_l0
-    output_with_env = with_env
-    output_need_grad_env = need_grad_env
-    output_need_grad_env = output_with_env and output_need_grad_env
-    _, output_output_overlap = flat_coverage(
-        output_specs, output_out_dim, "out_offset", "d3"
-    )
-    output_cases: list[str] = []
-    for output_group_idx, ((output_x_offset, output_d1), output_raw_specs) in enumerate(
-        group_source_input_paths(output_specs)
+    # Cap the number of receiver accumulators kept live during each row traversal.
+    output_groups = groups
+    live_output_cap = 20 if scalar_bytes == 8 else 40
+    if tile_output and any(
+        sum(int(spec["d3"]) for _, spec in paths) > max(
+            live_output_cap, output_register_values - 3 * (d1 + max(int(spec["d2"]) for _, spec in paths))
+        )
+        for (_, d1), paths in groups
     ):
-        output_channels = {
-            int(output_spec["channels"]) for _, output_spec in output_raw_specs
-        }
-        if len(output_channels) != 1:
-            raise ValueError(
-                "each triple backward hgo group must have one channel width"
+        output_groups = [
+            ((offset, components), paths)
+            for (offset, _, components, _), paths in group_forward_paths(
+                specs, axis="x", live_output_cap=live_output_cap
             )
-        output_channel_count = output_channels.pop()
-        output_y_groups: dict[tuple[int, int], list[tuple[int, dict[str, object]]]] = (
-            defaultdict(list)
-        )
-        for output_path_idx, output_spec in output_raw_specs:
-            output_y_groups[
-                (int(output_spec["y_offset"]), int(output_spec["d2"]))
-            ].append((output_path_idx, output_spec))
-        output_ordered_specs = sorted(
-            output_raw_specs, key=lambda path: len(path[1]["terms"]), reverse=True
-        )
-        output_lines = [
-            f"case {output_group_idx}: {{",
-            f"    if (u >= {output_channel_count}) break;",
         ]
-        for output_path_idx, output_spec in output_ordered_specs:
-            for output_k_idx in range(int(output_spec["d3"])):
-                output_lines.append(
-                    f"    float acc_p{output_path_idx}_{output_k_idx} = 0.0f;"
-                )
-        output_lines.extend(
-            r"""    const Index begin = rowptr[t];
-    const Index end = rowptr[t + 1];
-    {edge_loop}
-        const Index x_base = Index(s) * {in1_dim} + {x_offset} + u * {d1};
-        const Index y_base = e * {in2_dim};
-        const Index weight_base = e * {weight_numel};""".format(
-                edge_loop=(
-                    "        for (Index e = begin; e < end; ++e) {\n"
-                    "        const int s = __ldg(src + e);"
-                ),
-                in1_dim=output_in1_dim,
-                x_offset=output_x_offset,
-                d1=output_d1,
-                in2_dim=output_in2_dim,
-                weight_numel=output_weight_numel,
-            ).split("\n")
-        )
-        for output_i_idx in range(output_d1):
-            output_lines.extend(
-                r"""        const float x{i} = __ldg(x + x_base + {i});
-        const float rx{i} = __ldg(rx + x_base + {i});
-        const float sx{i} = __ldg(sx + x_base + {i});""".format(i=output_i_idx).split("\n")
-            )
-        if output_with_env:
-            output_lines.append(f"    const float env_e = __ldg(env + e);")
-            if output_need_grad_env:
-                output_lines.extend(r"""        const float re_e = re ? __ldg(re + e) : 0.0f;
-        const float se_e = se ? __ldg(se + e) : 0.0f;""".split("\n"))
-        for (output_y_offset, output_d2), output_group_specs in sorted(
-            output_y_groups.items(),
-            key=lambda group: sum(len(spec["terms"]) for _, spec in group[1]),
-            reverse=True,
-        ):
-            output_lines.append("    {")
-            for output_j_idx in range(output_d2):
-                output_j_abs = output_y_offset + output_j_idx
-                output_lines.extend(
-                    r"""        const float y{j} = __ldg(y + y_base + {j_abs});
-        const float ry{j} = __ldg(ry + y_base + {j_abs});
-        const float sy{j} = __ldg(sy + y_base + {j_abs});""".format(
-                        j=output_j_idx, j_abs=output_j_abs
-                    ).split("\n")
-                )
-            for output_path_idx, output_spec in sorted(
-                output_group_specs, key=lambda path: len(path[1]["terms"]), reverse=True
-            ):
-                output_weight_offset = int(output_spec["weight_offset"])
-                output_terms = list(output_spec["terms"])
-                output_lines.extend(
-                    r"""        {{
-            const float w = __ldg(weight + weight_base + {weight_offset} + {weight_channel_offset});
-            const float rw_value = __ldg(rw + weight_base + {weight_offset} + {weight_channel_offset});
-            const float sw_value = __ldg(sw + weight_base + {weight_offset} + {weight_channel_offset});""".format(
-                        weight_offset=output_weight_offset,
-                        weight_channel_offset=weight_channel_offset(output_spec),
-                    ).split("\n")
-                )
-                if output_with_env:
-                    output_lines[-3:] = emit_triple_bwd_env_weight_loads(
-                        output_weight_offset,
-                        need_grad_env=output_need_grad_env,
-                        channel=weight_channel_offset(output_spec),
-                    )
-                if output_with_l0 and int(output_spec["d3"]) == 1:
-                    output_lines.append("        float scalar_value = 0.0f;")
-                output_scalar_first = True
-                for output_class_idx, output_signature_class in enumerate(
-                    build_signed_ij_classes(
-                        output_terms,
-                        spec_y_offset=output_y_offset,
-                        y_name_base=output_y_offset,
-                    )
-                ):
-                    output_representative = output_signature_class.members[0]
-
-                    output_i_idx = output_representative.i_idx
-                    output_j_idx = output_representative.j_name
-                    output_extra = (
-                        f" + cross_weight * x{output_i_idx} * y{output_j_idx}"
-                        if output_need_grad_env
-                        else ""
-                    )
-                    if output_scalar_bytes == 8 and output_d1 < output_d2:
-                        output_mixed_product_value = (
-                            f"ry{output_j_idx} * (sx{output_i_idx} * w + x{output_i_idx} * sw_value) + sy{output_j_idx} * (rx{output_i_idx} * w + x{output_i_idx} * rw_value) + y{output_j_idx} * (sx{output_i_idx} * rw_value + rx{output_i_idx} * sw_value)"
-                            + output_extra
-                        )
-                    else:
-                        output_mixed_product_value = (
-                            f"sx{output_i_idx} * (ry{output_j_idx} * w + y{output_j_idx} * rw_value) + rx{output_i_idx} * (sy{output_j_idx} * w + y{output_j_idx} * sw_value) + x{output_i_idx} * (sy{output_j_idx} * rw_value + ry{output_j_idx} * sw_value)"
-                            + output_extra
-                        )
-                    output_lines.append(
-                        f"        float p{output_class_idx} = {output_mixed_product_value};"
-                    )
-                    for output_member in output_signature_class.members[1:]:
-                        output_op = "+=" if output_member.relative_sign > 0 else "-="
-                        output_i_idx = output_member.i_idx
-                        output_j_idx = output_member.j_name
-                        output_extra = (
-                            f" + cross_weight * x{output_i_idx} * y{output_j_idx}"
-                            if output_need_grad_env
-                            else ""
-                        )
-                        if output_scalar_bytes == 8 and output_d1 < output_d2:
-                            output_mixed_product_value = (
-                                f"ry{output_j_idx} * (sx{output_i_idx} * w + x{output_i_idx} * sw_value) + sy{output_j_idx} * (rx{output_i_idx} * w + x{output_i_idx} * rw_value) + y{output_j_idx} * (sx{output_i_idx} * rw_value + rx{output_i_idx} * sw_value)"
-                                + output_extra
-                            )
-                        else:
-                            output_mixed_product_value = (
-                                f"sx{output_i_idx} * (ry{output_j_idx} * w + y{output_j_idx} * rw_value) + rx{output_i_idx} * (sy{output_j_idx} * w + y{output_j_idx} * sw_value) + x{output_i_idx} * (sy{output_j_idx} * rw_value + ry{output_j_idx} * sw_value)"
-                                + output_extra
-                            )
-                        output_lines.append(
-                            f"        p{output_class_idx} {output_op} {output_mixed_product_value};"
-                        )
-                    for _, _, output_k_idx, output_coeff in output_representative.terms:
-                        output_lines.append(
-                            f"        acc_p{output_path_idx}_{int(output_k_idx)} += {float_literal(float(output_coeff))} * p{output_class_idx};"
-                        )
-                        if output_with_l0 and int(output_spec["d3"]) == 1:
-                            output_scalar_op = "=" if output_scalar_first else "+="
-                            output_lines.append(
-                                f"        scalar_value {output_scalar_op} {float_literal(float(output_coeff))} * p{output_class_idx};"
-                            )
-                            output_scalar_first = False
-                if output_with_l0 and int(output_spec["d3"]) == 1:
-                    output_offsets, output_width = l0_feature_layout(output_specs)
-                    if output_with_env:
-                        output_lines.append("        scalar_value = 0.0f;")
-                        for output_i, output_j, output__k, output_coeff in output_spec[
-                            "terms"
-                        ]:
-                            output_lines.append(
-                                f"        scalar_value += {float_literal(float(output_coeff))} * (sx{output_i} * (ry{output_j} * raw_w + y{output_j} * raw_rw) + rx{output_i} * (sy{output_j} * raw_w + y{output_j} * raw_sw) + x{output_i} * (sy{output_j} * raw_rw + ry{output_j} * raw_sw));"
-                            )
-                    if "l0_path" in output_spec:
-                        output_pointer = f"hl0 + Index(e) * {output_width} + {output_offsets[output_path_idx]} + u"
-                        output_lines.append(
-                            "                if (hl0) "
-                            + f"atomicAdd({output_pointer}, scalar_value);"
-                        )
-                    else:
-                        output_lines.append(
-                            f"        if (hl0) hl0[Index(e) * {output_width} + {output_offsets[output_path_idx]} + u] = scalar_value;"
-                        )
-                output_lines.append("    }")
-            output_lines.append("    }")
-        output_lines.append("}")
-        output_lines.append(f"const Index dgo_base = Index(t) * {output_out_dim};")
-        for output_path_idx, output_spec in output_ordered_specs:
-            output_out_offset = int(output_spec["out_offset"])
-            output_d3 = int(output_spec["d3"])
-            for output_k_idx in range(output_d3):
-                output_address = (
-                    f"dgo_base + {output_out_offset} + u * {output_d3} + {output_k_idx}"
-                )
-                output_value = f"acc_p{output_path_idx}_{output_k_idx}"
-                if output_output_overlap:
-                    output_lines.append(
-                        f"atomicAdd(dgo + {output_address}, {output_value});"
-                    )
-                else:
-                    if split_destination:
-                        output_lines.append(f"if (split_node) atomicAdd(dgo + {output_address}, {output_value}); else")
-                    output_lines.append(f"dgo[{output_address}] = {output_value};")
-        output_lines.extend(["break;", "}"])
-        output_cases.append("\n".join(output_lines))
-    hgo_cases = "\n".join(output_cases)
-    if split_destination:
-        hgo_cases = hgo_cases.replace(
-            "const Index begin = rowptr[t];",
-            f"const Index begin = rowptr[t] + Index(edge_part) * {FORWARD_SPLIT_EDGES};",
-        ).replace(
-            "const Index end = rowptr[t + 1];",
-            f"const Index end = split_node ? min(rowptr[t + 1], begin + {FORWARD_SPLIT_EDGES}) : rowptr[t + 1];\n"
-            "    if (begin >= end && edge_part) break;",
-        )
+    hgo_cases = emit_hgo_cases(
+        specs, output_groups, in1_dim=in1_dim, in2_dim=in2_dim, out_dim=out_dim,
+        weight_numel=weight_numel, scalar_bytes=scalar_bytes, with_l0=with_l0,
+        with_env=with_env, need_grad_env=need_grad_env, split_destination=split_destination,
+    )
     max_group_channels = max(
         next(iter({int(spec["channels"]) for _, spec in group_specs}))
         for _, group_specs in groups
@@ -921,10 +999,11 @@ dry{j} {op} ((sx{i} * w + x{i} * sw_value) * {q} + x{i} * w * {qs});""".format(
 
     launches: list[str] = []
     for task_idx, (group_idx, _, _, _) in enumerate(launch_tasks):
-        threads, channel_tiles = schedules[group_idx]
+        columns, channel_tiles = schedules[group_idx]
+        workers = min(source_edge_workers, max(1, 128 // columns))
         launches.append(
             r"""
-lunatp_uvuconv_triple_bwd_source_fp32<{task_idx}><<<dim3(static_cast<unsigned int>(num_segments), 1, {channel_tiles}),
+lunatp_uvuconv_triple_bwd_source_fp32<{task_idx}{launch_workers}><<<dim3(static_cast<unsigned int>(num_segments), 1, {channel_tiles}),
 {threads}, 0, state.streams[{task_idx}].stream()>>>(
 x.data_ptr<float>(), y.data_ptr<float>(), weight.data_ptr<float>(), grad_out.data_ptr<float>(),
 rx.data_ptr<float>(), ry.data_ptr<float>(), rw.data_ptr<float>(), sx.data_ptr<float>(), sy.data_ptr<float>(),
@@ -937,7 +1016,8 @@ cudaEventRecord(state.done[{task_idx}], state.streams[{task_idx}].stream());
 """.format(
                 task_idx=task_idx,
                 channel_tiles=channel_tiles,
-                threads=threads,
+                threads=columns * workers,
+                launch_workers=f", {workers}" if source_edge_workers > 1 else "",
             )
         )
 
@@ -960,7 +1040,7 @@ namespace {{
         + r"""constexpr int GEN_IN1_DIM = {in1_dim};
 constexpr int GEN_IN2_DIM = {in2_dim};
 constexpr int GEN_OUT_DIM = {out_dim};
-constexpr int GEN_NUM_GROUPS = {groups_count};
+constexpr int GEN_NUM_GROUPS = {output_groups_count};
 constexpr int GEN_NUM_SOURCE_TASKS = {launch_tasks_count};
 constexpr int GEN_NODE_PARTS = {node_parts};
 constexpr int GEN_NUM_PARTIALS = {partial_count};
@@ -979,7 +1059,7 @@ __device__ __forceinline__ float warp_reduce_sum(float value) {{
     asm volatile("st.global.cs.f32 [%0], %1;" ::"l"(ptr), "f"(value) : "memory");
 }}
 
-template <int TASK>
+template <int TASK{worker_parameter}>
 __global__ void lunatp_uvuconv_triple_bwd_source_fp32(
     const float *__restrict__ x, const float *__restrict__ y, const float *__restrict__ weight,
     const float *__restrict__ grad_out, const float *__restrict__ rx, const float *__restrict__ ry,
@@ -994,9 +1074,7 @@ __global__ void lunatp_uvuconv_triple_bwd_source_fp32(
     const int s_node = segment_nodes[segment_idx];
     const Index begin = segment_begin[segment_idx];
     const Index end = segment_end[segment_idx];
-    const int u = blockIdx.z * blockDim.x + threadIdx.x;
-    const int lane = threadIdx.x & 31;
-    const int warp_id = threadIdx.x >> 5;
+    {source_channel_setup}
     constexpr int task = TASK;
     Index x_base = 0;
     switch (task) {{
@@ -1004,11 +1082,24 @@ __global__ void lunatp_uvuconv_triple_bwd_source_fp32(
             in1_dim=in1_dim,
             in2_dim=in2_dim,
             out_dim=out_dim,
-            groups_count=len(groups),
+            output_groups_count=len(output_groups),
             launch_tasks_count=len(launch_tasks),
             node_parts=node_parts,
             partial_count=partial_count,
             hgo_tiles=hgo_tiles,
+            worker_parameter=", int EDGE_WORKERS" if source_edge_workers > 1 else "",
+            source_channel_setup=(
+                "const int columns = blockDim.x / EDGE_WORKERS;\n"
+                "    const int thread = threadIdx.x % columns;\n"
+                "    const int edge_worker = threadIdx.x / columns;\n"
+                "    const int u = blockIdx.z * columns + thread;\n"
+                "    const int lane = thread & 31;\n"
+                "    const int warp_id = thread >> 5;"
+                if source_edge_workers > 1 else
+                "const int u = blockIdx.z * blockDim.x + threadIdx.x;\n"
+                "    const int lane = threadIdx.x & 31;\n"
+                "    const int warp_id = threadIdx.x >> 5;"
+            ),
             tail_reduction=tail_reduction,
         )
         + "\n".join(
@@ -2160,219 +2251,11 @@ if (lane == 0) {{
             source_edge_branches.append("\n".join(source_edge_lines))
         paired_node_y_branches = "\n".join(source_edge_branches)
 
-    output_specs = specs
-    output_in1_dim = in1_dim
-    output_in2_dim = in2_dim
-    output_out_dim = out_dim
-    output_weight_numel = weight_numel
-    output_scalar_bytes = scalar_bytes
-    output_with_l0 = with_l0
-    output_with_env = with_env
-    output_need_grad_env = need_grad_env
-    output_need_grad_env = output_with_env and output_need_grad_env
-    _, output_output_overlap = flat_coverage(
-        output_specs, output_out_dim, "out_offset", "d3"
+    hgo_cases = emit_hgo_cases(
+        specs, group_source_input_paths(specs), in1_dim=in1_dim, in2_dim=in2_dim, out_dim=out_dim,
+        weight_numel=weight_numel, scalar_bytes=scalar_bytes, with_l0=with_l0,
+        with_env=with_env, need_grad_env=need_grad_env,
     )
-    output_cases: list[str] = []
-    for output_group_idx, ((output_x_offset, output_d1), output_raw_specs) in enumerate(
-        group_source_input_paths(output_specs)
-    ):
-        output_channels = {
-            int(output_spec["channels"]) for _, output_spec in output_raw_specs
-        }
-        if len(output_channels) != 1:
-            raise ValueError(
-                "each triple backward hgo group must have one channel width"
-            )
-        output_channel_count = output_channels.pop()
-        output_y_groups: dict[tuple[int, int], list[tuple[int, dict[str, object]]]] = (
-            defaultdict(list)
-        )
-        for output_path_idx, output_spec in output_raw_specs:
-            output_y_groups[
-                (int(output_spec["y_offset"]), int(output_spec["d2"]))
-            ].append((output_path_idx, output_spec))
-        output_ordered_specs = sorted(
-            output_raw_specs, key=lambda path: len(path[1]["terms"]), reverse=True
-        )
-        output_lines = [
-            f"case {output_group_idx}: {{",
-            f"    if (u >= {output_channel_count}) break;",
-        ]
-        for output_path_idx, output_spec in output_ordered_specs:
-            for output_k_idx in range(int(output_spec["d3"])):
-                output_lines.append(
-                    f"    float acc_p{output_path_idx}_{output_k_idx} = 0.0f;"
-                )
-        output_lines.extend(
-            r"""    const Index begin = rowptr[t];
-    const Index end = rowptr[t + 1];
-    {edge_loop}
-        const Index x_base = Index(s) * {in1_dim} + {x_offset} + u * {d1};
-        const Index y_base = e * {in2_dim};
-        const Index weight_base = e * {weight_numel};""".format(
-                edge_loop=(
-                    "        for (Index e = begin; e < end; ++e) {\n"
-                    "        const int s = __ldg(src + e);"
-                ),
-                in1_dim=output_in1_dim,
-                x_offset=output_x_offset,
-                d1=output_d1,
-                in2_dim=output_in2_dim,
-                weight_numel=output_weight_numel,
-            ).split("\n")
-        )
-        for output_i_idx in range(output_d1):
-            output_lines.extend(
-                r"""        const float x{i} = __ldg(x + x_base + {i});
-        const float rx{i} = __ldg(rx + x_base + {i});
-        const float sx{i} = __ldg(sx + x_base + {i});""".format(i=output_i_idx).split("\n")
-            )
-        if output_with_env:
-            output_lines.append(f"    const float env_e = __ldg(env + e);")
-            if output_need_grad_env:
-                output_lines.extend(r"""        const float re_e = re ? __ldg(re + e) : 0.0f;
-        const float se_e = se ? __ldg(se + e) : 0.0f;""".split("\n"))
-        for (output_y_offset, output_d2), output_group_specs in sorted(
-            output_y_groups.items(),
-            key=lambda group: sum(len(spec["terms"]) for _, spec in group[1]),
-            reverse=True,
-        ):
-            output_lines.append("    {")
-            for output_j_idx in range(output_d2):
-                output_j_abs = output_y_offset + output_j_idx
-                output_lines.extend(
-                    r"""        const float y{j} = __ldg(y + y_base + {j_abs});
-        const float ry{j} = __ldg(ry + y_base + {j_abs});
-        const float sy{j} = __ldg(sy + y_base + {j_abs});""".format(
-                        j=output_j_idx, j_abs=output_j_abs
-                    ).split("\n")
-                )
-            for output_path_idx, output_spec in sorted(
-                output_group_specs, key=lambda path: len(path[1]["terms"]), reverse=True
-            ):
-                output_weight_offset = int(output_spec["weight_offset"])
-                output_terms = list(output_spec["terms"])
-                output_lines.extend(
-                    r"""        {{
-            const float w = __ldg(weight + weight_base + {weight_offset} + {weight_channel_offset});
-            const float rw_value = __ldg(rw + weight_base + {weight_offset} + {weight_channel_offset});
-            const float sw_value = __ldg(sw + weight_base + {weight_offset} + {weight_channel_offset});""".format(
-                        weight_offset=output_weight_offset,
-                        weight_channel_offset=weight_channel_offset(output_spec),
-                    ).split("\n")
-                )
-                if output_with_env:
-                    output_lines[-3:] = emit_triple_bwd_env_weight_loads(
-                        output_weight_offset,
-                        need_grad_env=output_need_grad_env,
-                        channel=weight_channel_offset(output_spec),
-                    )
-                if output_with_l0 and int(output_spec["d3"]) == 1:
-                    output_lines.append("        float scalar_value = 0.0f;")
-                output_scalar_first = True
-                for output_class_idx, output_signature_class in enumerate(
-                    build_signed_ij_classes(
-                        output_terms,
-                        spec_y_offset=output_y_offset,
-                        y_name_base=output_y_offset,
-                    )
-                ):
-                    output_representative = output_signature_class.members[0]
-
-                    output_i_idx = output_representative.i_idx
-                    output_j_idx = output_representative.j_name
-                    output_extra = (
-                        f" + cross_weight * x{output_i_idx} * y{output_j_idx}"
-                        if output_need_grad_env
-                        else ""
-                    )
-                    if output_scalar_bytes == 8 and output_d1 < output_d2:
-                        output_mixed_product_value = (
-                            f"ry{output_j_idx} * (sx{output_i_idx} * w + x{output_i_idx} * sw_value) + sy{output_j_idx} * (rx{output_i_idx} * w + x{output_i_idx} * rw_value) + y{output_j_idx} * (sx{output_i_idx} * rw_value + rx{output_i_idx} * sw_value)"
-                            + output_extra
-                        )
-                    else:
-                        output_mixed_product_value = (
-                            f"sx{output_i_idx} * (ry{output_j_idx} * w + y{output_j_idx} * rw_value) + rx{output_i_idx} * (sy{output_j_idx} * w + y{output_j_idx} * sw_value) + x{output_i_idx} * (sy{output_j_idx} * rw_value + ry{output_j_idx} * sw_value)"
-                            + output_extra
-                        )
-                    output_lines.append(
-                        f"        float p{output_class_idx} = {output_mixed_product_value};"
-                    )
-                    for output_member in output_signature_class.members[1:]:
-                        output_op = "+=" if output_member.relative_sign > 0 else "-="
-                        output_i_idx = output_member.i_idx
-                        output_j_idx = output_member.j_name
-                        output_extra = (
-                            f" + cross_weight * x{output_i_idx} * y{output_j_idx}"
-                            if output_need_grad_env
-                            else ""
-                        )
-                        if output_scalar_bytes == 8 and output_d1 < output_d2:
-                            output_mixed_product_value = (
-                                f"ry{output_j_idx} * (sx{output_i_idx} * w + x{output_i_idx} * sw_value) + sy{output_j_idx} * (rx{output_i_idx} * w + x{output_i_idx} * rw_value) + y{output_j_idx} * (sx{output_i_idx} * rw_value + rx{output_i_idx} * sw_value)"
-                                + output_extra
-                            )
-                        else:
-                            output_mixed_product_value = (
-                                f"sx{output_i_idx} * (ry{output_j_idx} * w + y{output_j_idx} * rw_value) + rx{output_i_idx} * (sy{output_j_idx} * w + y{output_j_idx} * sw_value) + x{output_i_idx} * (sy{output_j_idx} * rw_value + ry{output_j_idx} * sw_value)"
-                                + output_extra
-                            )
-                        output_lines.append(
-                            f"        p{output_class_idx} {output_op} {output_mixed_product_value};"
-                        )
-                    for _, _, output_k_idx, output_coeff in output_representative.terms:
-                        output_lines.append(
-                            f"        acc_p{output_path_idx}_{int(output_k_idx)} += {float_literal(float(output_coeff))} * p{output_class_idx};"
-                        )
-                        if output_with_l0 and int(output_spec["d3"]) == 1:
-                            output_scalar_op = "=" if output_scalar_first else "+="
-                            output_lines.append(
-                                f"        scalar_value {output_scalar_op} {float_literal(float(output_coeff))} * p{output_class_idx};"
-                            )
-                            output_scalar_first = False
-                if output_with_l0 and int(output_spec["d3"]) == 1:
-                    output_offsets, output_width = l0_feature_layout(output_specs)
-                    if output_with_env:
-                        output_lines.append("        scalar_value = 0.0f;")
-                        for output_i, output_j, output__k, output_coeff in output_spec[
-                            "terms"
-                        ]:
-                            output_lines.append(
-                                f"        scalar_value += {float_literal(float(output_coeff))} * (sx{output_i} * (ry{output_j} * raw_w + y{output_j} * raw_rw) + rx{output_i} * (sy{output_j} * raw_w + y{output_j} * raw_sw) + x{output_i} * (sy{output_j} * raw_rw + ry{output_j} * raw_sw));"
-                            )
-                    if "l0_path" in output_spec:
-                        output_pointer = f"hl0 + Index(e) * {output_width} + {output_offsets[output_path_idx]} + u"
-                        output_lines.append(
-                            "                if (hl0) "
-                            + f"atomicAdd({output_pointer}, scalar_value);"
-                        )
-                    else:
-                        output_lines.append(
-                            f"        if (hl0) hl0[Index(e) * {output_width} + {output_offsets[output_path_idx]} + u] = scalar_value;"
-                        )
-                output_lines.append("    }")
-            output_lines.append("    }")
-        output_lines.append("}")
-        output_lines.append(f"const Index dgo_base = Index(t) * {output_out_dim};")
-        for output_path_idx, output_spec in output_ordered_specs:
-            output_out_offset = int(output_spec["out_offset"])
-            output_d3 = int(output_spec["d3"])
-            for output_k_idx in range(output_d3):
-                output_address = (
-                    f"dgo_base + {output_out_offset} + u * {output_d3} + {output_k_idx}"
-                )
-                output_value = f"acc_p{output_path_idx}_{output_k_idx}"
-                if output_output_overlap:
-                    output_lines.append(
-                        f"atomicAdd(dgo + {output_address}, {output_value});"
-                    )
-                else:
-                    output_lines.append(f"dgo[{output_address}] = {output_value};")
-        output_lines.extend(["break;", "}"])
-        output_cases.append("\n".join(output_lines))
-    hgo_cases = "\n".join(output_cases)
     weight_x_cases = "\n".join(
         f"case {group_idx}: x_base = Index(s_node) * GEN_IN1_DIM + {x_offset} + u * {d1}; break;"
         for group_idx, ((x_offset, d1), _) in enumerate(groups)
@@ -3425,7 +3308,7 @@ def run(
     split_destination = (
         graph.split_nodes and graph.max_in_degree > 3 * FORWARD_SPLIT_EDGES
         and graph.max_in_degree * x.shape[0] > 2 * src.numel()
-        and x.dtype == torch.float32 and env is None and gl0 is None
+        and env is None and gl0 is None
     )
     if split_destination:
         supported = getattr(op, "_triple_destination_split_supported", None)
@@ -3461,11 +3344,36 @@ def run(
             cache_name += "_fixed"
         if split_destination:
             cache_name += "_split"
-        extension = getattr(op, cache_name, None)
-        if extension is None:
+        # For small graphs, keep each receiver group in one block.
+        tile_output = src.numel() >= 2 * FORWARD_SPLIT_EDGES and (
+            x.dtype == torch.float32 or (env is None and gl0 is None)
+        )
+        if tile_output:
+            cache_name += "_tiled_output"
+        # Keep channel ownership fixed and spend spare warps on disjoint edges.
+        properties = get_device_properties(x.device)
+        source_rows = source_segments.nodes.numel()
+        use_edge_workers = (
+            env is None and gl0 is None and op.in2_dim >= 32
+            and 8 * source_rows <= src.numel()
+            and source_rows * ((op.max_channels + 31) // 32)
+            <= 3 * properties.multi_processor_count
+        )
+        if use_edge_workers:
+            cache_name += "_edge_workers"
+        shared_limit = properties.shared_memory_per_block
+        cache_name += f"_device{x.device.index}"
+        cached = getattr(op, cache_name, None)
+        if cached is None:
             specs = [dict(spec) for spec in op.generated_specs]
             x_components = sum(d1 for (_, d1), _ in group_source_input_paths(specs))
             if x_components <= UVU_CONV_TRIPLE_BWD_SOURCE_COMPONENT_LIMIT:
+                threads = 4 * properties.warp_size
+                if x.dtype == torch.float64:
+                    # Reserve registers for indexing before sizing FP64 accumulators.
+                    output_register_values = (registers_per_thread(properties, threads, 2) - 32) // 2
+                else:
+                    output_register_values = registers_per_thread(properties, threads, 3) // 8 * 8
                 source, partial_count, node_parts = (
                     make_uvu_conv_triple_bwd_source_edge_source(
                         specs,
@@ -3473,8 +3381,12 @@ def run(
                         in2_dim=op.in2_dim,
                         out_dim=op.out_dim,
                         weight_numel=op.weight_numel,
+                        shared_limit=shared_limit,
+                        output_register_values=output_register_values,
                         scalar_bytes=x.element_size(),
                         split_destination=split_destination,
+                        tile_output=tile_output,
+                        source_edge_workers=4 if use_edge_workers else 1,
                         with_l0=grad_l0 is not None,
                         with_env=env is not None,
                         need_grad_env=need_grad_env,
@@ -3502,18 +3414,18 @@ def run(
             if x.dtype == torch.float64:
                 source = cuda_source_to_fp64(source)
             extension = load_tp_extension(
-                name, source, max_channels=op.max_channels, index_bits=op.index_bits
+                name, source, max_channels=op.max_channels, index_bits=op.index_bits,
+                arch=get_cuda_arch(x.device),
             )
-            op._triple_bwd_source = source
-            setattr(op, cache_name, extension)
-            op._triple_bwd_partial_count = partial_count
-            op._triple_bwd_node_parts = node_parts
+            cached = extension, partial_count, node_parts
+            setattr(op, cache_name, cached)
             x_holes, _ = flat_coverage(specs, op.in1_dim, "x_offset", "d1")
             out_holes, out_overlap = flat_coverage(
                 specs, op.out_dim, "out_offset", "d3"
             )
             op._triple_bwd_node_partials_need_zero = bool(x_holes)
             op._triple_bwd_dgo_need_zero = bool(out_holes) or out_overlap
+        extension, partial_count, node_parts = cached
 
         # Like the compiled extension, this policy is cached for the immutable
         # operator metadata. It needs no tensor reads or per-call graph analysis.
@@ -3556,7 +3468,7 @@ def run(
             torch.zeros if op._triple_bwd_node_partials_need_zero else torch.empty
         )
         dx_partial = node_alloc(
-            (op._triple_bwd_node_parts * num_segments, op.in1_dim),
+            (node_parts * num_segments, op.in1_dim),
             device=x.device,
             dtype=x.dtype,
         )
@@ -3566,7 +3478,7 @@ def run(
             else torch.empty_like
         )(dx_partial)
         partial_shape = (
-            op._triple_bwd_partial_count,
+            partial_count,
             num_edges,
             op.in2_dim,
         )

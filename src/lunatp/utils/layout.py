@@ -513,6 +513,8 @@ def select_indexing(op: Any, nodes: int, edges: int) -> Any:
         )
     if op.index_bits == 64:
         return op
+    if torch.compiler.is_compiling():
+        return compiled_wide_operator(op._torch_config)
     op.prepare_indexing()
     return op.index64_operator
 
@@ -528,3 +530,10 @@ def compiled_operator(config: str) -> Any:
     from ..interface import restore_compiled_operator
 
     return restore_compiled_operator(config)
+
+
+@torch.compiler.assume_constant_result  # type: ignore[untyped-decorator]
+def compiled_wide_operator(config: str) -> Any:
+    op = compiled_operator(config)
+    prepare_indexing(op)
+    return op.index64_operator

@@ -32,7 +32,6 @@ CUDA_OPERANDS = {
     "be": "se",
 }
 
-SHARED_MEMORY_BYTES = 48 * 1024
 DESTINATION_GROUP_TERM_LIMIT = 512
 SOURCE_BUNDLE_WIDTH_LIMIT = 64
 ENVELOPE_TRIPLE_SOURCE_WIDTH_LIMIT = 32
@@ -46,12 +45,21 @@ PARTIAL_NODE_TILES_PER_SM_LIMIT = 8
 NEIGHBOR_EDGES_PER_NODE = 8
 
 
+@dataclass(frozen=True)
+class LaunchLimits:
+    block_threads: int
+    shared_bytes: int
+    shared_blocks_per_sm: int
+
+
 SOURCE_BUCKET_STREAMS = r"""
 struct SourceBucketStreams {
     explicit SourceBucketStreams(int device, const std::vector<int64_t> &handles)
-        : streams{at::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(handles.at(0)), device),
-                  at::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(handles.at(1)), device)} {
+        : done(handles.size(), nullptr) {
         c10::cuda::CUDAGuard guard(device);
+        streams.reserve(handles.size());
+        for (auto handle : handles)
+            streams.push_back(at::cuda::getStreamFromExternal(reinterpret_cast<cudaStream_t>(handle), device));
         C10_CUDA_CHECK(cudaEventCreateWithFlags(&start, cudaEventDisableTiming));
         for (auto &event : done)
             C10_CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
@@ -67,9 +75,9 @@ struct SourceBucketStreams {
     }
     SourceBucketStreams(const SourceBucketStreams &) = delete;
     SourceBucketStreams &operator=(const SourceBucketStreams &) = delete;
-    at::cuda::CUDAStream streams[2];
+    std::vector<at::cuda::CUDAStream> streams;
     cudaEvent_t start = nullptr;
-    cudaEvent_t done[2] = {nullptr, nullptr};
+    std::vector<cudaEvent_t> done;
 };
 """
 
@@ -183,7 +191,7 @@ def configure_uuu_conv(op, meta, dtype, index_bits):
             (*source_tiles, *op.forward_group_tiles), default=0
         )
 
-    op._device_sm_counts = {}
+    op._device_schedules = {}
     op._needs_zero = {}
     for role, dim, offset, width in (
         ("x", op.in1_dim, "x_offset", "d1"),
@@ -289,13 +297,12 @@ def get_source_write_spans(paths, wanted, node_offsets=None):
 
 
 def make_source_task(
-    name, calls, paths, wanted, node_offsets=None, *, scalar_paths=(), scalar_owner=None
+    launch, paths, wanted, node_offsets=None, *, scalar_paths=(), scalar_owner=None
 ):
     roles = tuple(n for n in wanted if n in ("x", "rx", "y", "ry", "w", "rw"))
     cost = sum(int(spec["channels"]) * len(spec["terms"]) for _, spec in paths)
     task = dict(
-        name=name,
-        calls=calls,
+        launch=launch,
         spans=get_source_write_spans(paths, roles, node_offsets),
         cost=cost * len(roles),
     )
@@ -360,5 +367,3 @@ def build_uuu_conv_metadata(
             "generated_specs",
         )
     }
-
-

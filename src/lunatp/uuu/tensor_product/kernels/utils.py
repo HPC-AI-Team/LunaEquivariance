@@ -7,11 +7,12 @@ import torch
 from ....utils.cg import build_cg_terms, wigner_3j
 from ....utils.layout import TensorProductConfig, UuuMetadata, UuuTensorPathSpec, CUDA_TASK_TABLE_WARP_LIMIT
 from ....utils.contractions import PROGRAMS
+from .....utils.precision import float_literal
+from .....utils.extension import BINDING_CFLAGS
+from .....utils.indexing import make_index_variants_source
+from .....utils.jit import load_extension
 
 UUU_THREADS = 128
-# Estimate cached scalars and accumulators, leaving room for address registers.
-UUU_FUSED_REGISTER_BUDGET = 112
-UUU_BACKWARD_REGISTER_BUDGET = 160
 # Traverse large generated bodies in groups to improve instruction-cache reuse.
 UUU_GROUP_MAJOR_SOURCE_BYTES = 512 * 1024
 
@@ -103,6 +104,26 @@ def contraction_dependencies(order, outputs):
     return cg, z, expressions, q_names, z_names, roles
 
 
+def cg_product_source(terms, pairs, result, value, indent=""):
+    """Share an exact coefficient across same-magnitude terms for one component."""
+    groups = {}
+    for i, j, k, coefficient in terms:
+        groups.setdefault((k, abs(coefficient)), []).append((i, j, coefficient < 0))
+    lines = []
+    for (k, coefficient), entries in groups.items():
+        products = []
+        for i, j, negative in entries:
+            sign = "-" if negative else ""
+            products.extend((sign + value(x, i), value(y, j)) for x, y in pairs)
+        left, right = products[0]
+        total = f"{left} * {right}"
+        for left, right in products[1:]:
+            total = f"fmaf({left}, {right}, {total})"
+        accumulator = result(k)
+        lines.append(f"{indent}{accumulator} = fmaf({float_literal(coefficient)}, {total}, {accumulator});")
+    return lines
+
+
 def find_root(parent, index):
     while parent[index] != index:
         parent[index] = parent[parent[index]]
@@ -131,9 +152,7 @@ def connected_path_groups(specs):
     return groups.values()
 
 
-def prepare_fused_group(
-    order, dtype, paths, names, *, register_budget=UUU_FUSED_REGISTER_BUDGET
-):
+def prepare_fused_group(order, dtype, paths, names, *, register_budget):
     _, _, _, q_names, z_names, roles = contraction_dependencies(order, names)
     output_slices = {
         name: sorted({output_slice(spec, name) for spec in paths})
@@ -172,52 +191,141 @@ def prepare_fused_group(
     }
 
 
-CUDA_HEADERS = r"""#include <torch/extension.h>
+CUDA_HEADERS = r"""#include <ATen/core/Tensor.h>
+#include <ATen/ops/empty.h>
+#include <ATen/ops/empty_like.h>
+#include <ATen/ops/zeros.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <torch/csrc/utils/pybind.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <vector>"""
 
 
-def make_channel_schedule(groups, cases):
+def load_uuu_extension(name, source, dtype, arch, index_bits):
+    flags = ["-O3", *BINDING_CFLAGS, f"-gencode=arch=compute_{arch},code=sm_{arch}"]
+    if index_bits == 64:
+        flags.append(f"-gencode=arch=compute_{arch},code=compute_{arch}")
+    if dtype is torch.float32 and "reduce_weight_tile" not in source:
+        flags.append("--use_fast_math")
+    extension = load_extension(
+        name,
+        cuda_sources=make_index_variants_source(source, name, compact_only=index_bits == 32),
+        extra_cflags=["-O3", *BINDING_CFLAGS], extra_cuda_cflags=flags, no_implicit_headers=True,
+    )
+    return getattr(extension, f"i{index_bits}")
+
+
+def make_channel_schedule(
+    groups, cases, *, reduce_weight=False, weight_groups=(), cache_row_bytes=0,
+    dense_rows=False, heavy_rows=False, wave_tail=(1, 4),
+):
     """Choose item/channel or warp owners once during kernel compilation."""
     group_major = sum(map(len, cases)) >= UUU_GROUP_MAJOR_SOURCE_BYTES
     channels = {group["channels"] for group in groups}
-    if len(channels) == 1:
+    if len(channels) == 1 and not reduce_weight:
         count = next(iter(channels))
-        index = r"""const Index item_channel = Index(blockIdx.x) * GEN_THREADS + threadIdx.x;
-    const Index n = item_channel / {channels};
-    const int u = item_channel % {channels};
+        row_block = (
+            "(Index(blockIdx.z) * gridDim.x + blockIdx.x)" if cache_row_bytes else "Index(blockIdx.x)"
+        )
+        index = f"""const Index item_channel = {row_block} * blockDim.x + threadIdx.x;
+    const Index n = item_channel / {count};
+    const int u = item_channel % {count};
     if (n >= num_items) return;
-    const int group = blockIdx.y;""".format(channels=count)
-        grid = f"const dim3 grid(static_cast<unsigned int>(\n        (int64_t(num_items) * {count} + GEN_THREADS - 1) / GEN_THREADS), {len(groups)});"
+    const int group = blockIdx.y;"""
+        grid = f"const dim3 grid(static_cast<unsigned int>(\n        (int64_t(num_items) * {count} + threads - 1) / threads), {len(groups)});"
+        work_per_item = count * len(groups)
+        if cache_row_bytes:
+            # Reuse inputs across output groups while each slice fits in L2.
+            channel_bytes = (cache_row_bytes + count - 1) // count
+            chunks = "const int64_t chunks = std::min<int64_t>(65535, (item_blocks + tile - 1) / tile);"
+            if dense_rows:
+                chunks = """const int64_t cache_wave = int64_t(properties->multiProcessorCount);
+    const int64_t chunks = tile >= 2 * cache_wave
+        ? std::min<int64_t>(65535, (item_blocks + tile - 1) / tile) : 1;"""
+            grid = f"""const int64_t item_blocks = (int64_t(num_items) * {count} + threads - 1) / threads;
+    const int64_t budget = int64_t(properties->l2CacheSize) * 2 / 3;
+    const int64_t tile = std::max<int64_t>(1, budget / (int64_t({channel_bytes}) * threads));
+    {chunks}
+    const dim3 grid(static_cast<unsigned int>((item_blocks + chunks - 1) / chunks),
+                    {len(groups)}, static_cast<unsigned int>(chunks));"""
         if len(groups) > 1 and not group_major:
             # Interleave groups within each item/channel tile to reuse input rows.
             index = r"""const int group = Index(blockIdx.x) % {groups};
-    const Index item_channel = (Index(blockIdx.x) / {groups}) * GEN_THREADS + threadIdx.x;
+    const Index item_channel = (Index(blockIdx.x) / {groups}) * blockDim.x + threadIdx.x;
     const Index n = item_channel / {channels};
     const int u = item_channel % {channels};
     if (n >= num_items) return;""".format(channels=count, groups=len(groups))
-            grid = f"const dim3 grid(static_cast<unsigned int>(\n        ((int64_t(num_items) * {count} + GEN_THREADS - 1) / GEN_THREADS) * {len(groups)}));"
+            grid = f"const dim3 grid(static_cast<unsigned int>(\n        ((int64_t(num_items) * {count} + threads - 1) / threads) * {len(groups)}));"
         constants = ""
     else:
-        # Every warp executes one branch and one channel tile. No block reduction
-        # or communication is needed, so final partial channel warps can return.
+        # A group and channel tile is owned by a warp, or by a CTA when
+        # several rows contribute to one shared weight.
+        columns = min(32, 1 << (max(channels) - 1).bit_length())
+        separate_rows = reduce_weight and group_major and 0 < len(weight_groups) < len(groups)
+        ordered_groups = list(enumerate(groups))
+        if separate_rows:
+            ordered_groups.sort(key=lambda entry: entry[0] not in weight_groups)
         tasks = [
             (index, base)
-            for index, group in enumerate(groups)
-            for base in range(0, group["channels"], 32)
+            for index, group in ordered_groups
+            for base in range(0, group["channels"], columns)
         ]
-        constants = f"constexpr int64_t GEN_NUM_WARP_TASKS = {len(tasks)};\n"
-        index = r"""const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int64_t item_task = int64_t(blockIdx.x) * (GEN_THREADS / 32) + warp;
-    const Index n = item_task / GEN_NUM_WARP_TASKS;
-    if (n >= num_items) return;
-    const int64_t task = item_task % GEN_NUM_WARP_TASKS;
+        constants = f"constexpr Index GEN_NUM_WARP_TASKS = {len(tasks)};\n"
+        if reduce_weight:
+            constants += (
+                f"constexpr int GEN_WARP_COLUMNS = {columns};\n"
+                "constexpr int GEN_WEIGHT_ROWS = GEN_THREADS / GEN_WARP_COLUMNS;\n"
+            )
+            index = r"""const int lane = threadIdx.x & (GEN_WARP_COLUMNS - 1);
+    const int row = threadIdx.x / GEN_WARP_COLUMNS;
+    const Index row_tile = Index(blockIdx.x) / GEN_NUM_WARP_TASKS;
+    const int64_t task = Index(blockIdx.x) % GEN_NUM_WARP_TASKS;
+    const Index begin = row_tile * tile_rows;
+    const Index first_row = begin + row;
+    const Index end = min(int64_t(begin) + tile_rows, num_items);
 """
+            grid = r"""const dim3 grid(static_cast<unsigned int>(partial_rows * GEN_NUM_WARP_TASKS));"""
+            if separate_rows:
+                weight_tasks = sum(group in weight_groups for group, _ in tasks)
+                constants += (
+                    f"constexpr Index GEN_WEIGHT_TASKS = {weight_tasks};\n"
+                    "constexpr Index GEN_FEATURE_TASKS = GEN_NUM_WARP_TASKS - GEN_WEIGHT_TASKS;\n"
+                )
+                # Independent feature gradients need no row reduction. Use
+                # the same CTA layout but give them a single row tile.
+                index = r"""const int lane = threadIdx.x & (GEN_WARP_COLUMNS - 1);
+    const int row = threadIdx.x / GEN_WARP_COLUMNS;
+    const Index weight_tiles = (num_items + tile_rows - 1) / tile_rows;
+    const Index feature_tiles = (num_items + GEN_WEIGHT_ROWS - 1) / GEN_WEIGHT_ROWS;
+    const Index weight_blocks = weight_tiles * GEN_WEIGHT_TASKS;
+    const bool weight_block = Index(blockIdx.x) < weight_blocks;
+    const Index block = weight_block ? blockIdx.x : Index(blockIdx.x) - weight_blocks;
+    const Index tiles = weight_block ? weight_tiles : feature_tiles;
+    const Index row_tile = block % tiles;
+    const Index task = block / tiles + (weight_block ? 0 : GEN_WEIGHT_TASKS);
+    const int rows_per_tile = weight_block ? tile_rows : GEN_WEIGHT_ROWS;
+    const Index begin = row_tile * rows_per_tile;
+    const Index first_row = begin + row;
+    const Index end = min(int64_t(begin) + rows_per_tile, num_items);
+"""
+                grid = r"""const dim3 grid(static_cast<unsigned int>(
+        partial_rows * GEN_WEIGHT_TASKS + row_blocks * GEN_FEATURE_TASKS));"""
+        else:
+            constants += f"constexpr int GEN_WARP_COLUMNS = {columns};\n"
+            index = r"""const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & (GEN_WARP_COLUMNS - 1);
+    const Index item_task = Index(blockIdx.x) * (blockDim.x / 32) + warp;
+    const Index n = item_task / GEN_NUM_WARP_TASKS * (32 / GEN_WARP_COLUMNS)
+                  + (threadIdx.x & 31) / GEN_WARP_COLUMNS;
+    if (n >= num_items) return;
+    const Index task = item_task % GEN_NUM_WARP_TASKS;
+"""
+            grid = r"""const int64_t warps = ((num_items + 32 / GEN_WARP_COLUMNS - 1) / (32 / GEN_WARP_COLUMNS)) * GEN_NUM_WARP_TASKS;
+    const dim3 grid(static_cast<unsigned int>((warps + threads / 32 - 1) / (threads / 32)));"""
+        work_per_item = len(tasks) * columns
         if len(tasks) <= CUDA_TASK_TABLE_WARP_LIMIT:
             constants += (
                 "__device__ __constant__ int GEN_TASK_GROUP[GEN_NUM_WARP_TASKS] = {"
@@ -232,19 +340,47 @@ def make_channel_schedule(groups, cases):
         else:
             index += "    int group;\n    int u;\n"
             start = 0
-            for group_index, group in enumerate(groups):
-                end = start + (group["channels"] + 31) // 32
+            for position, (group_index, group) in enumerate(ordered_groups):
+                end = start + (group["channels"] + columns - 1) // columns
                 branch = (
                     f"if (task < {end})"
-                    if not group_index
+                    if not position
                     else "else"
-                    if group_index == len(groups) - 1
+                    if position == len(groups) - 1
                     else f"else if (task < {end})"
                 )
-                index += f"    {branch} {{ group = {group_index}; u = int(task - {start}) * 32 + lane; }}\n"
+                index += f"    {branch} {{ group = {group_index}; u = int(task - {start}) * {columns} + lane; }}\n"
                 start = end
-        grid = r"""const dim3 grid(static_cast<unsigned int>((int64_t(num_items) * GEN_NUM_WARP_TASKS + GEN_THREADS / 32 - 1) / (GEN_THREADS / 32)));"""
-    return index, grid, constants
+    if reduce_weight:
+        launch = "const int threads = GEN_THREADS;"
+    else:
+        properties = "properties" if cache_row_bytes else "at::cuda::getCurrentDeviceProperties()"
+        # Full channel rows reuse features across warps with a compact grid.
+        dense_rows = dense_rows and len(channels) == 1 and next(iter(channels)) >= 32
+        numerator, denominator = wave_tail
+        dense_launch = f"""const int64_t sms = wave / 2;
+    const int64_t blocks = (work + GEN_THREADS - 1) / GEN_THREADS;
+    const int64_t tail = blocks % sms;
+    const bool compact = blocks > sms && (!tail || {denominator} * tail >= {numerator} * sms);
+    """ if dense_rows else ""
+        full_launch = "compact || " if dense_rows else ""
+        half_threads = 32 if heavy_rows else 64
+        launch = f"""const int64_t wave = {properties}->multiProcessorCount * 2;
+    const int64_t work = std::min(num_items, wave * GEN_THREADS) * {work_per_item};
+    {dense_launch}const int threads = {full_launch}work >= wave * GEN_THREADS ? GEN_THREADS : work >= wave * {half_threads} ? 64 : 32;"""
+    if cache_row_bytes:
+        launch = "const auto* properties = at::cuda::getCurrentDeviceProperties();\n    " + launch
+    return index, launch + "\n    " + grid, constants
+
+
+def make_thread_launch(kernel, arguments, max_threads, specialize):
+    if not specialize:
+        return f"{kernel}<<<grid, threads, 0, stream>>>(\n        {arguments});"
+    launches = [
+        f"case {threads}: {kernel}<{threads}><<<grid, {threads}, 0, stream>>>({arguments}); break;"
+        for threads in (32, 64, 128) if threads <= max_threads
+    ]
+    return "switch (threads) {\n" + "\n".join(launches) + "\n}"
 
 
 def build_uuu_metadata(

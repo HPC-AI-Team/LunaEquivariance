@@ -8,9 +8,9 @@ import torch
 from ....utils.cg import weight_channel_offset
 from ....utils.runtime import get_overlap_state
 from .....utils.precision import float_literal
-from .....utils.extension import load_tp_extension
+from .....utils.extension import get_device_properties, load_tp_extension
 from ....utils.layout import build_signed_ij_classes, l0_feature_layout
-from .utils import group_source_input_paths
+from .utils import emit_warp_channel_stores, group_source_input_paths
 from ..graph import SourceSegmentTables
 
 
@@ -67,6 +67,20 @@ def make_uvu_conv_bwd_source(
     op, *, with_env=False, need_grad_env=False, with_l0=False
 ):
     """Generate a precision-specialized first-order derivative and its scratch layout."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    return make_uvu_conv_bwd_source_for_device(
+        op, get_device_properties(device),
+        with_env=with_env, need_grad_env=need_grad_env, with_l0=with_l0,
+    )
+
+
+def make_uvu_conv_bwd_source_for_device(
+    op, properties, *, with_env=False, need_grad_env=False, with_l0=False,
+    short_rows=False, edge_workers=1, small_source_grid=False,
+):
+    registers_per_sm = properties.regs_per_multiprocessor
+    max_warps = properties.max_threads_per_multi_processor // properties.warp_size
+
     kernel_params = ", const double* env" if with_env else ""
     kernel_args = ", env->data_ptr<double>()" if with_env else ""
     if need_grad_env:
@@ -78,7 +92,8 @@ def make_uvu_conv_bwd_source(
     l0_offsets, l0_dim = l0_feature_layout(op.generated_specs) if with_l0 else ({}, 0)
     groups = group_source_input_paths(op.generated_specs)
     widths = {int(s["channels"]) for s in op.generated_specs}
-    small_program = sum(d for (_, d), _ in groups) <= 16
+    fp64 = op.compute_dtype == torch.float64
+    small_program = sum(d for (_, d), _ in groups) <= (8 if fp64 else 16)
     program_live_words = []
     for (_, dim), paths in groups:
         go_by_y = defaultdict(int)
@@ -91,14 +106,20 @@ def make_uvu_conv_bwd_source(
             + 32
         )
     wide_program = max(program_live_words) <= 120
-    fuse = op.compute_dtype == torch.float32 and len(widths) == 1 and small_program
+    # Use one traversal when wide, small angular groups fit in the FP64 register budget.
+    fuse = len(widths) == 1 and small_program and (
+        not fp64 or (op.max_channels >= 4 * 32 and not (with_env or with_l0))
+    )
     bundles = [groups] if fuse else [[g] for g in groups]
-    segmented = not fuse
-    bodies, launches, kernels = [], [], []
+    segmented = fp64 or not fuse
+    bodies, launches, kernels, launch_work = [], [], [], []
     partial_count = 0
     covered_x = set()
     zero_y = False
     vectorized = False
+    edge_start = "begin" if edge_workers == 1 else "begin + edge_worker"
+    edge_step = "++p" if edge_workers == 1 else f"p += {edge_workers}"
+    channel_warps = "blockDim.x / 32" if edge_workers == 1 else f"blockDim.x / {32 * edge_workers}"
     for group_id, bundle in enumerate(bundles):
         paths = [(pid, s) for _, gp in bundle for pid, s in gp]
         d1 = sum(d for (_, d), _ in bundle)
@@ -126,8 +147,11 @@ def make_uvu_conv_bwd_source(
                 for _, spec in paths
             )
         )
-        resident_warps = 16 if live_words <= 120 else (12 if live_words <= 156 else 8)
-        vector_limit = 192 if resident_warps == 12 else 160
+        complete_warps = channels % 32 == 0
+        plain_fp32 = complete_warps and not (fp64 or with_env or with_l0)
+        moderate = 120 < live_words and (plain_fp32 or live_words <= 156)
+        register_words = 160 if moderate else (128 if live_words <= 120 else 256)
+        vector_limit = 192 if moderate else 160
         vector = (
             2
             if channels % 64 == 0
@@ -145,15 +169,31 @@ def make_uvu_conv_bwd_source(
         if wide_block:
             vector = 1
             if not fuse:
-                resident_warps = 16
+                register_words = 128
+        resident_warps = min(max_warps, registers_per_sm // (32 * register_words))
         padded_channels = ((channels // vector + 31) // 32) * 32
-        limit = min(128 if wide_block else 32, padded_channels)
+        block_channels = 128 if wide_block else 32
+        if (
+            small_source_grid and 32 < padded_channels <= block_channels
+            and padded_channels * live_words > registers_per_sm // 4
+        ):
+            block_channels = 64
+        limit = min(block_channels, padded_channels)
         threads = max(t for t in range(32, limit + 1, 32) if padded_channels % t == 0)
         vectorized |= vector == 2
         tiles = (channels + threads * vector - 1) // (threads * vector)
-        min_blocks = max(1, resident_warps // (vector * (threads // 32)))
-        kernel = f"lunatp_uvuconv_bwd_source_fp64<{group_id}, {tiles}, {vector}, {min_blocks}, {threads}, INDEX>"
+        block_threads = threads * edge_workers
+        min_blocks = max(1, resident_warps // (vector * (block_threads // 32)))
+        if (
+            short_rows and fuse
+            and not (with_env or with_l0)
+            and min_blocks == 2
+            and threads * live_words > registers_per_sm // 3
+        ):
+            min_blocks = 3
+        kernel = f"lunatp_uvuconv_bwd_source_fp64<{group_id}, {tiles}, {vector}, {min_blocks}, {block_threads}, INDEX>"
         kernels.append(kernel)
+        launch_work.append(sum(len(spec["terms"]) * channels for _, spec in paths))
         partial_base = partial_count
         partial_count += (channels + 32 * vector - 1) // (32 * vector)
         for (xo, dim), _ in bundle:
@@ -180,11 +220,13 @@ def make_uvu_conv_bwd_source(
                         + ";",
                         f"    double {prefix}gx{v}_{i} = 0.0;",
                     ]
-        lines += r"""    for (Index p = begin; p < end; ++p) {{
+        lines += r"""    for (Index p = {edge_start}; p < end; {edge_step}) {{
 {edge_index}
         const INDEX yb = INDEX(e) * Y_DIM;
         const INDEX gb = INDEX(d) * GO_DIM;
         const INDEX wb = INDEX(e) * W_DIM;""".format(
+            edge_start=edge_start,
+            edge_step=edge_step,
             edge_index=(
                 textwrap.indent("const Index e = edge_ids[p];\nconst int d = __ldg(dst + e);", '        ')
             ),
@@ -318,34 +360,63 @@ def make_uvu_conv_bwd_source(
                 lines.append("            }")
             if tail:
                 lines.append("        }")
-            for j in range(d2):
-                lines.append(f"            const double sy{j} = warp_sum(gy{j});")
-                if with_env:
-                    lines.append(
-                        f"            store_lane_zero(gy_partial + (int64_t({partial_base} + tile * (blockDim.x / 32) + warp) * edges + e) * Y_DIM + {yo + j}, sy{j}, lane);"
-                    )
-                else:
-                    lines += [
-                        "            if (lane == 0) {",
-                        f"                const int part = {partial_base} + tile * (blockDim.x / 32) + warp;",
-                        f"                gy_partial[(int64_t(part) * edges + e) * Y_DIM + {yo + j}] = sy{j};",
-                        "            }",
-                    ]
+            if complete_warps and d2 > 1 and not (with_env or with_l0):
+                part = f"{partial_base} + tile * ({channel_warps}) + warp"
+                lines.append(f"            const int part = {part};")
+                stores = emit_warp_channel_stores(
+                    [f"gy{j}" for j in range(d2)],
+                    "gy_partial",
+                    "(int64_t(part) * edges + e) * Y_DIM",
+                    yo,
+                    scalar="double",
+                    # Bound the temporary shuffle state when several channel
+                    # contractions keep source accumulators live.
+                    components_per_tile=32 if fp64 or len(ypaths) == 1 else 8 // vector,
+                )
+                lines.extend(textwrap.indent("\n".join(stores), "            ").splitlines())
+            else:
+                for j in range(d2):
+                    lines.append(f"            const double sy{j} = warp_sum(gy{j});")
+                    if with_env:
+                        lines.append(
+                            f"            store_lane_zero(gy_partial + (int64_t({partial_base} + tile * ({channel_warps}) + warp) * edges + e) * Y_DIM + {yo + j}, sy{j}, lane);"
+                        )
+                    else:
+                        lines += [
+                            "            if (lane == 0) {",
+                            f"                const int part = {partial_base} + tile * ({channel_warps}) + warp;",
+                            f"                gy_partial[(int64_t(part) * edges + e) * Y_DIM + {yo + j}] = sy{j};",
+                            "            }",
+                        ]
             lines.append("        }")
         if need_grad_env:
             lines += [
                 "        const double ge_sum = warp_sum(ge_value);",
-                f"        store_lane_zero(ge_partial + int64_t({partial_base} + tile * (blockDim.x / 32) + warp) * edges + e, ge_sum, lane);",
+                f"        store_lane_zero(ge_partial + int64_t({partial_base} + tile * ({channel_warps}) + warp) * edges + e, ge_sum, lane);",
             ]
         lines.append("    }")
-        for (x_offset, d1), _ in bundle:
-            prefix = prefixes[x_offset]
-            for v in range(vector):
-                for i in range(d1):
-                    lines.append(
-                        ("if (active_channel) " if tail else "")
-                        + f"gx_partial[int64_t(segment) * X_DIM + {x_offset} + u * {d1} + {v * d1 + i}] = {prefix}gx{v}_{i};"
-                    )
+        state = [
+            (x_offset, dim, v * dim + i, f"{prefixes[x_offset]}gx{v}_{i}")
+            for (x_offset, dim), _ in bundle
+            for v in range(vector)
+            for i in range(dim)
+        ]
+        if edge_workers > 1:
+            lines.append(f"    __shared__ double source_sums[{block_threads * len(state)}];")
+            for slot, (_, _, _, name) in enumerate(state):
+                lines.append(f"    source_sums[{slot * block_threads} + threadIdx.x] = {name};")
+            lines.append("    __syncthreads();")
+            lines.append("    if (edge_worker != 0) break;")
+        for slot, (offset, dim, component, name) in enumerate(state):
+            if edge_workers > 1:
+                name = " + ".join(
+                    f"source_sums[{slot * block_threads + worker * threads} + threadIdx.x]"
+                    for worker in range(edge_workers)
+                )
+            lines.append(
+                ("if (active_channel) " if tail else "")
+                + f"gx_partial[int64_t(segment) * X_DIM + {offset} + u * {dim} + {component}] = {name};"
+            )
         lines += ["    break;", "}"]
         bodies.append("\n".join(lines))
         launches.append(
@@ -356,12 +427,12 @@ segment_begin.data_ptr<EdgeIndex>(), segment_end.data_ptr<EdgeIndex>(), segment_
 gx_partial.data_ptr<double>(), gy_partial.data_ptr<double>(), gw.data_ptr<double>(), edges{kernel_args});""".format(
                 kernel=kernel,
                 tiles=tiles,
-                threads=threads,
+                threads=block_threads,
                 source_index_type="EdgeIndex" if segmented else "int32_t",
                 kernel_args=kernel_args,
             )
         )
-    index_types = ("Index",) if op.compute_dtype == torch.float32 else ("int64_t",)
+    index_types = ("Index",) if not fp64 or (fuse and op.index_bits == 32) else ("int64_t",)
     cache_setup = "\n".join(
         f"""C10_CUDA_CHECK(cudaFuncSetCacheConfig({kernel.replace(", INDEX>", ", " + index_type + ">")}, cudaFuncCachePreferL1));"""
         for index_type in index_types
@@ -369,6 +440,16 @@ gx_partial.data_ptr<double>(), gy_partial.data_ptr<double>(), gw.data_ptr<double
     )
     stream_state, state_parameter, stream_binding = "", "", ""
     if len(launches) > 1:
+        primary, auxiliary = launches[::2], launches[1::2]
+        if fp64:
+            # Balance the independent source groups by contraction work.
+            stream_work = [0, 0]
+            stream_launches = ([], [])
+            for work, launch in sorted(zip(launch_work, launches), key=lambda item: -item[0]):
+                stream = int(stream_work[1] < stream_work[0])
+                stream_launches[stream].append(launch)
+                stream_work[stream] += work
+            primary, auxiliary = stream_launches
         # Source groups own disjoint input slices and partial-buffer slots.
         # Their reductions run only after all groups have completed.
         stream_state = r"""
@@ -406,8 +487,8 @@ struct SourceStreams {
 """
         launches = ["        C10_CUDA_CHECK(cudaEventRecord(state.start, stream));", "C10_CUDA_CHECK(cudaStreamWaitEvent(state.worker, state.start, 0));"] + [
             launch.replace(", 0, stream>>>", ", 0, state.worker>>>")
-            for launch in launches[1::2]
-        ] + ["C10_CUDA_CHECK(cudaEventRecord(state.done, state.worker));"] + launches[::2] + ["C10_CUDA_CHECK(cudaStreamWaitEvent(stream, state.done, 0));"]
+            for launch in auxiliary
+        ] + ["C10_CUDA_CHECK(cudaEventRecord(state.done, state.worker));"] + primary + ["C10_CUDA_CHECK(cudaStreamWaitEvent(stream, state.done, 0));"]
     launch_body = "\n".join(launches)
     launch_body = launch_body.replace(", INDEX>", ", " + index_types[0] + ">")
     env_reduce = r"""
@@ -437,6 +518,18 @@ __device__ __forceinline__ void store_lane_zero(double *ptr, double value, int l
                                    : "memory");
 }
 """ if with_env else ""
+    channel_setup = (
+        "const int u = (tile * blockDim.x + threadIdx.x) * VECTOR;\n"
+        "    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;"
+        if edge_workers == 1
+        else (
+            f"constexpr int columns = THREADS / {edge_workers};\n"
+            "    const int column = threadIdx.x % columns;\n"
+            "    const int edge_worker = threadIdx.x / columns;\n"
+            "    const int u = (tile * columns + column) * VECTOR;\n"
+            "    const int lane = column & 31, warp = column >> 5;"
+        )
+    )
     source = r"""
 #include <torch/extension.h>
 #include <optional>
@@ -474,8 +567,7 @@ __global__ __launch_bounds__(THREADS, MIN_BLOCKS) void lunatp_uvuconv_bwd_source
     const int tile = blockIdx.x % TILES;
     const int node = {source_node};
     const Index begin = segment_begin[segment], end = segment_end[{source_row}];
-    const int u = (tile * blockDim.x + threadIdx.x) * VECTOR;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    {channel_setup}
     switch (GROUP) {{
 {bodies}
     }}
@@ -541,6 +633,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{ {stream_binding}m.def("run_uvu_conv_
         env_store=env_store,
         source_index_type="EdgeIndex" if segmented else "int32_t",
         kernel_params=kernel_params,
+        channel_setup=channel_setup,
         source_node="segment_nodes[segment]" if segmented else "segment",
         source_row="segment" if segmented else "segment + 1",
         bodies=textwrap.indent(chr(10).join(bodies), '        '),
@@ -584,22 +677,59 @@ def run(op, x, y, w, g, graph, env, gl0, *, needs=(True, True, True, False)):
     x, y, go = node_features, edge_attr, grad_out
     with_env = env is not None
     with_l0 = grad_l0 is not None
+    properties = get_device_properties(x.device)
     flags = int(with_env) + 2 * int(need_grad_env) + 4 * int(with_l0)
-    cache_name = "_source_first_ext" + (f"_{flags}" if flags else "")
-    ext = getattr(op, cache_name, None)
-    if ext is None:
-        (
-            source,
-            op._source_first_segmented,
-            op._source_first_partials,
-            op._source_first_vectorized,
-            op._source_first_zero_x,
-            op._source_first_zero_y,
-        ) = make_uvu_conv_bwd_source(
-            op,
+    # One segment per node bounds all source rows, including empty rows.
+    short_rows = (
+        not flags and op.compute_dtype == torch.float32 and op.max_channels > 128
+        and op.index_bits == 32 and graph.source_segments is not None
+        and graph.source_segments.nodes.numel() == x.shape[0]
+    )
+    if short_rows:
+        flags += 8
+    edge_workers = 1
+    # Give each source segment more edge workers when channel tiles leave SMs underfilled.
+    if (
+        not flags and op.in2_dim >= 32 and graph.source_segments is not None
+    ):
+        source_rows = graph.source_segments.nodes.numel()
+        channel_tiles = (op.max_channels + 31) // 32
+        if (
+            source_rows > 0
+            and src.numel() >= 16 * source_rows
+            and source_rows * channel_tiles <= 3 * properties.multi_processor_count
+        ):
+            components = getattr(op, "_source_first_components", None)
+            if components is None:
+                components = max(int(spec["d1"]) for spec in op.generated_specs)
+                op._source_first_components = components
+            # Leave shared memory for the reduction and its other state.
+            workers = 4
+            shared_bytes = components * workers * properties.warp_size * torch.float64.itemsize
+            if components >= 9 and shared_bytes <= 2 * properties.shared_memory_per_block // 3:
+                edge_workers = workers
+            if edge_workers > 1:
+                flags += 16
+    # Split a wide source row only when the grid needs more independent work.
+    small_source_grid = (
+        op.compute_dtype == torch.float32 and 32 < op.max_channels <= 128
+        and x.shape[0] < 2 * properties.multi_processor_count
+    )
+    if small_source_grid:
+        flags += 32
+    registers_per_sm = properties.regs_per_multiprocessor
+    max_warps = properties.max_threads_per_multi_processor // properties.warp_size
+    cache_name = f"_source_first_ext_{flags}_{registers_per_sm}_{max_warps}"
+    cached = getattr(op, cache_name, None)
+    if cached is None:
+        source, *layout = make_uvu_conv_bwd_source_for_device(
+            op, properties,
             with_env=with_env,
             need_grad_env=need_grad_env,
             with_l0=with_l0,
+            short_rows=short_rows,
+            edge_workers=edge_workers,
+            small_source_grid=small_source_grid,
         )
         name = (
             "lunatp_uvuconv_bwd_source_fp64"
@@ -609,8 +739,10 @@ def run(op, x, y, w, g, graph, env, gl0, *, needs=(True, True, True, False)):
         ext = load_tp_extension(
             name, source, max_channels=op.max_channels, index_bits=op.index_bits
         )
-        setattr(op, cache_name, ext)
-    if op._source_first_segmented:
+        cached = (ext, *layout)
+        setattr(op, cache_name, cached)
+    ext, segmented, parts, vectorized, zero_x, zero_y = cached
+    if segmented:
         segments = graph.source_segments
     else:
         segments = SourceSegmentTables(
@@ -621,30 +753,30 @@ def run(op, x, y, w, g, graph, env, gl0, *, needs=(True, True, True, False)):
             rowptr=src_rowptr,
         )
     # Contiguous offset views can still violate double2 base alignment.
-    if op._source_first_vectorized:
+    if vectorized:
         if weight.data_ptr() % 16:
             weight = weight.clone()
         if go.data_ptr() % 16:
             go = go.clone()
 
     gx, gy, gw = torch.empty_like(x), torch.empty_like(y), torch.empty_like(weight)
-    if op._source_first_segmented:
-        gx_partial = (torch.zeros if op._source_first_zero_x else torch.empty)(
+    if segmented:
+        gx_partial = (torch.zeros if zero_x else torch.empty)(
             (segments.nodes.numel(), op.in1_dim), device=x.device, dtype=x.dtype
         )
     else:
         gx_partial = gx
-        if op._source_first_zero_x:
+        if zero_x:
             gx.zero_()
-    gy_shape = (op._source_first_partials, src.numel(), op.in2_dim)
-    gy_partial = (torch.zeros if op._source_first_zero_y else torch.empty)(
+    gy_shape = (parts, src.numel(), op.in2_dim)
+    gy_partial = (torch.zeros if zero_y else torch.empty)(
         gy_shape, device=x.device, dtype=x.dtype
     )
     grad_env = None
     ge_partial = None
     if need_grad_env:
         grad_env = y.new_empty((src.numel(), 1))
-        ge_partial = y.new_empty((op._source_first_partials, src.numel()))
+        ge_partial = y.new_empty((parts, src.numel()))
 
     state_args = (get_overlap_state(op, x.device, ext._Streams),) if hasattr(ext, "_Streams") else ()
     ext.run_uvu_conv_bwd(
