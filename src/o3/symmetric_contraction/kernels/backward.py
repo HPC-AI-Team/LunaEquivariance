@@ -1,8 +1,12 @@
 """Generate first derivatives of symmetric contractions."""
 
+import re
 from math import isqrt
 
-from .utils import CGPreparation, REVERSE_STATIC_WORK_LIMIT, cg_path_limits
+from . import cg_emit
+from .utils import (
+    CGPreparation, REVERSE_STATIC_WORK_LIMIT, angular_rows, cg_path_limits, shared_memory_budget,
+)
 
 
 def make_backward_source(meta, dtype="float32", *, preparation=None):
@@ -60,7 +64,76 @@ def make_backward_source(meta, dtype="float32", *, preparation=None):
             return projected if prefer_projection else preparation.segmented("backward", recouple_cubic=True)
         return None
 
-    return make_cg_source(meta, 1, preparation, select_segmented=select_segmented)
+    return make_cg_source(meta, 1, preparation, select_source=select_segmented)
+
+
+def stage_short_adjoint_writeback(source, meta, constants, bounds, minimum_blocks, layout, widths, *,
+                                  threads, channel_tile, sparse_channels, private_scope):
+    """Coalesce input gradient stores when a private walk leaves room for a shared tile."""
+    element_size = meta.get("element_size", 4)
+    if not (element_size == 4 and sparse_channels and private_scope and constants["COMPLETE_INPUT"]
+            and not constants["STREAM_GRADIENTS"] and channel_tile == threads == 32
+            and constants["SHARED_BYTES"] == 0
+            and 2 * meta["input_dim"] * threads * element_size <= shared_memory_budget(meta, 2)):
+        return source
+
+    rows = angular_rows(layout, widths)
+    if not cg_emit.coalescing_reduces_sectors(rows):
+        return source
+
+    # Store the tile through shared memory with one or two atom rows per block.
+    kernel = f"__global__ {bounds} void contract("
+    staged_bounds = f"__launch_bounds__(2 * THREADS, {max(1, minimum_blocks // 2)})"
+    source = source.replace(kernel, f"__global__ {staged_bounds} void contract(", 1)
+    source = source.replace("BatchIndex(blockIdx.x) * (THREADS / CHANNEL_TILE)",
+                            "BatchIndex(blockIdx.x) * (int(blockDim.x) / CHANNEL_TILE)", 1)
+    staging_bytes = "2 * THREADS * INPUT_COMPONENTS * sizeof(Element)"
+    source = re.sub(
+        r"^    C10_CUDA_CHECK\(cudaFuncSetAttribute\(contract, cudaFuncAttributePreferredSharedMemoryCarveout, [^)]+\)\);\n",
+        "", source, count=1, flags=re.MULTILINE,
+    )
+    source = source.replace(
+        "cudaFuncAttributeMaxDynamicSharedMemorySize, SHARED_BYTES)",
+        f"cudaFuncAttributeMaxDynamicSharedMemorySize, SHARED_BYTES + {staging_bytes})",
+        1,
+    )
+    source = source.replace("(&ctas, contract, THREADS, COHORTS[i].shared)",
+                            "(&ctas, contract, THREADS, COHORTS[i].shared "
+                            "+ THREADS * INPUT_COMPONENTS * sizeof(Element))")
+    raw = "const RawFeatures raw{x, rx, bx, dx, drx, atom, channel, valid};"
+    source = source.replace(
+        raw, raw + "\n    Element* const gradient_tile = storage + launch.shared / sizeof(Element) + "
+        "(threadIdx.x / CHANNEL_TILE) * INPUT_COMPONENTS * CHANNEL_TILE;", 1,
+    )
+    source = cg_emit.replace_finish_input(source, """    __device__ __forceinline__
+    void finish_input(int i, Component c, RawFeatures raw, Element* tile, int first, int component) const {
+        if (raw.dx && c.contains(raw.channel)) {
+            const int lane = threadIdx.x % CHANNEL_TILE;
+            tile[first * CHANNEL_TILE + lane * c.stride + component] = dx.read(i).x;
+        }
+    }""", rows, arguments="gradient_tile, ")
+    begin = source.index("void register_group_0(")
+    end = source.index(") {", begin)
+    source = source[:end] + ", Element* gradient_tile = nullptr" + source[end:]
+    source = source.replace("PRIVATE_PLANES ? local_planes : nullptr, raw);",
+                            "PRIVATE_PLANES ? local_planes : nullptr, raw, gradient_tile);")
+    source = source.replace("if constexpr (STREAM_GRADIENTS) {", "{")
+    stores = cg_emit.coalesced_adjoint_writes(rows, scalar=True)
+    code = "    if (dx && atom < atoms) {\n        __syncwarp();\n" + stores + "\n    }\n"
+    begin = source.index("    if (REVERSE && !STREAM_GRADIENTS && valid && (dx")
+    end = source.index("    if (WRITE_OUTPUT && valid && dg)", begin)
+    source = source[:begin] + code + source[end:]
+    return source.replace(
+        "contract<<<dim3(tiles, launch.channel_tiles, launch.slices), THREADS, launch.shared,",
+        "const Index owner_ctas = tiles * launch.channel_tiles;\n"
+        "                const int rows = 1 + (owner_ctas > 2 * launch.resident);\n"
+        "                const int threads = rows * THREADS;\n"
+        "                const auto blocks = (tiles + rows - 1) / rows;\n"
+        "                contract<<<dim3(blocks, launch.channel_tiles, launch.slices), threads, "
+        "launch.shared + threads * INPUT_COMPONENTS * sizeof(Element),",
+        1,
+    )
+
 
 
 def segmented_wave_schedule(work, limits, channel_tile, channel_tiles, work_slices, *,

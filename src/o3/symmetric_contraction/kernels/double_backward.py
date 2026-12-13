@@ -6,19 +6,20 @@ from itertools import accumulate
 from string import Template
 from textwrap import indent
 
+from . import cg_emit
 from .cg_emit import (
     SEGMENTED_GROUP as GROUP, SEGMENTED_OPERAND as OPERAND, rewrite_retained_operands,
     segmented_input_order as second_input_order,
 )
 from .utils import (
     CACHE_ACCESS_COST, CGPreparation, angular_rows, angular_spans, cg_path_limits,
-    channel_tile_loop, component_layout,
+    channel_tile_loop, component_layout, shared_memory_budget,
 )
 
 
 def make_double_backward_source(meta, dtype="float32", *, preparation=None):
     """Emit the second derivative over the shared CG layouts."""
-    from .cg import make_cg_source
+    from .cg import plan_contraction, make_cg_source
 
     if preparation is None:
         preparation = CGPreparation(meta)
@@ -26,7 +27,15 @@ def make_double_backward_source(meta, dtype="float32", *, preparation=None):
     def single_slice(source):
         return isinstance(source, str) and "constexpr int WORK_SLICES = 1;" in source
 
-    def select_segmented(cg_layout):
+    def select_source(cg_layout):
+        if cg_layout is None and "cg_dag" in meta:
+            cache = meta.get("l2_cache_bytes", 0)
+            work = 2 * meta["num_paths"] * meta["input_dim"]
+            if cache and work >= 1 << 18:
+                staged = plan_contraction(dict(meta, fill_staged_grid=True), 2, preparation)
+                # The live pair values and adjoints share cache during the prefix walk.
+                if staged is not None and 0 < 2 * staged.pair_bytes_per_atom <= cache:
+                    return staged.source
         if cg_layout is not None and not cg_layout.register_waves:
             if (cg_layout.staged_primals
                     and preparation.cubic_projection_saves_work(cg_path_limits(meta), weight_passes=3)):
@@ -42,7 +51,43 @@ def make_double_backward_source(meta, dtype="float32", *, preparation=None):
                 return source
         return None
 
-    return make_cg_source(meta, 2, preparation, select_segmented=select_segmented)
+    return make_cg_source(meta, 2, preparation, select_source=select_source)
+
+
+def stage_private_primals(source, meta, constants, *, shared_private_attrs, compact_scope, scope_work,
+                          shared_limit, threads, min_blocks):
+    """Move long-lived, infrequently read primal Jets into spare shared slots."""
+    from .cg import PROJECTED_VALUE_GROUP_WORK
+
+    if not (shared_private_attrs and constants["COMPLETE_INPUT"] and not compact_scope
+            and scope_work > PROJECTED_VALUE_GROUP_WORK):
+        return source, False
+
+    # Retain the register-limited residency even with attribute gradients.
+    available = min(shared_limit, shared_memory_budget(meta, max(1, min_blocks)))
+    element_size = meta.get("element_size", 4)
+    components = meta["input_dim"]
+    capacity = min(components // 3, (available - constants["SHARED_BYTES"]) // (2 * threads * element_size))
+    if capacity <= 0:
+        return source, False
+
+    register_walk = cg_emit.REGISTER_GROUP.search(source)[3]
+    reads = {i: [] for i in range(components)}
+    for position, match in enumerate(cg_emit.INPUT_READ.finditer(register_walk)):
+        reads[int(match[1])].append(position)
+    used = [i for i, positions in reads.items() if positions]
+    slots = sorted(used, key=lambda i: (len(reads[i]), reads[i][0] - reads[i][-1]))[:capacity]
+    if not slots:
+        return source, False
+    source = cg_emit.stage_shared_input_adjoints(source, slots, components, 0, primal=True)
+    shared = f"{2 * len(slots)} * THREADS * sizeof(Element)"
+    source = re.sub(r"(constexpr int SHARED_BYTES = \d+);", rf"\1 + {shared};", source, count=1)
+    start = source.index("static constexpr Cohort COHORTS[]")
+    end = source.index("};", start)
+    cohort = re.sub(r"(\{0, \d+, \d+, \d+, )\d+(, \d+, \d+\},)",
+                    r"\g<1>SHARED_BYTES\2", source[start:end], count=1)
+    return source[:start] + cohort + source[end:], True
+
 
 
 def second_reload_test(definitions, inputs, work, coverage):

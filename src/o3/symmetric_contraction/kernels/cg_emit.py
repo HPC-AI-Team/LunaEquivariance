@@ -560,224 +560,6 @@ def share_reverse_attribute_state(text, definitions, calls, *, second=False):
     )
     return text.replace(old, classify, 1), definitions, calls
 
-def specialize_forward_mix(source, *, register_file, uniform):
-    """Reuse the sparse CG groups for a bounded, dense attribute specialization."""
-    single = isinstance(source, str)
-    if single and "project_weights<<<" in source and "namespace forward_full_grid {" not in source:
-        return source
-
-    resident_warps = register_file // (32 * 128)
-    bound = f"__launch_bounds__(THREADS, {resident_warps + 1})"
-    units = []
-    for unit in (source,) if single else source:
-        work = re.search(r"constexpr int WORK_SLICES = (\d+);", unit)
-        windows = int(work[1]) if work else 0
-        threads = re.search(r"constexpr int THREADS = (\d+);", unit)
-        warps, tail = divmod(int(threads[1]), 32) if threads else (0, 0)
-        full_warp = not tail and "constexpr int CHANNEL_TILE = 32;" in unit
-        projected = "project_weights<<<" in unit
-        roomy = ("namespace forward_full_grid {" in unit and full_warp and warps == 1
-                 and bound in unit and 0 < windows <= 16)
-        if roomy:
-            mixed = _specialize_forward_unit(unit)
-            # One fewer resident warp crosses the 128-register allocation boundary.
-            unit = mixed.replace(bound, f"__launch_bounds__(THREADS, {resident_warps})", 1) if mixed != unit else unit
-        elif uniform and full_warp and warps and windows > resident_warps and (single or projected):
-            bounds = re.search(r"__launch_bounds__\(THREADS, (\d+)\)", unit)
-            cuts = re.search(r"constexpr int MAX_SLICES = (\d+);", unit)
-            # The row stays live across a window and needs both short cuts and register headroom.
-            if bounds and cuts and windows <= int(cuts[1]) and int(bounds[1]) * warps <= resident_warps:
-                unit = preload_forward_attributes(unit, shared_mix=True, defer_single_scale=not projected)
-        elif 3 <= windows <= 4 and projected:
-            unit = preload_forward_attributes(unit)
-        elif uniform and full_warp and projected and "namespace forward_full_grid {" in unit:
-            unit = preload_forward_attributes(unit, shared_mix=True)
-        units.append(unit)
-    return units[0] if single else tuple(units)
-
-
-def _specialize_forward_calls(unit, dense_selector, groups=None):
-    def call(match):
-        label, code, name = match.groups()
-        if groups is not None and name not in groups:
-            return match[0]
-        dense = code.replace(name + "(", name + "<true>(", 1)
-        sparse = code.replace(name + "(", name + "<false>(", 1)
-        return f"{label} if ({dense_selector}) {dense} else {sparse} break;"
-
-    return re.sub(r"(case \d+:) ((?:accumulator = )?(group_\d+)\([^\n]*?\);) break;", call, unit)
-
-
-def preload_forward_attributes(unit, *, defer_single_scale=False, shared_mix=False, pipeline_weights=False,
-                               active_groups=False):
-    elements = re.search(r"constexpr int NUM_ELEMENTS = ([234]);", unit)
-    if not elements:
-        return unit
-
-    weight = r"mix_weights\(weights, nullptr, attrs, nullptr, node, ([^,\n]+), active\)\.x"
-    if not pipeline_weights and not re.search(weight, unit):
-        return unit
-    method = "forward_weight" if shared_mix else "forward_weight<DenseAttributes>"
-    template = "" if shared_mix else "template<bool DenseAttributes>\n"
-    unit = re.sub(weight, rf"{method}(weights, \1, state)", unit)
-    signature = (r"(^__device__ __noinline__ \w+ group_\d+\(\s*)"
-                 r"const Element\* weights, const Element\* rw, const Element\* attrs, const Element\* ra,\s*"
-                 r"Element\* sw, bool need_attrs, Index node, int channel, unsigned active, bool valid")
-    unit = re.sub(signature, template + r"\1const Element* weights, int channel, "
-                  r"ForwardAttributes state, bool valid", unit, flags=re.MULTILINE)
-    unit = unit.replace("valid && (active || need_attrs)", "valid && state.first_weight >= 0")
-    unit = unit.replace("valid && active ? weights + Index(__ffs(active) - 1) * WEIGHT_SIZE + channel : nullptr",
-                        "valid && state.first_weight >= 0 ? weights + state.first_weight + channel : nullptr")
-    if active_groups:
-        unit = unit.replace("weights + Index(__ffs(active) - 1) * WEIGHT_SIZE + channel;",
-                            "weights + state.first_weight + channel;")
-    unit = unit.replace("(weights, rw, attrs, ra, sw, sa != nullptr, node, channel, active, valid",
-                        "(weights, channel, state, valid")
-
-    pipelined = pipeline_weights and not shared_mix
-    dense_weight = "weights[Index(e) * WEIGHT_SIZE + path_channel]"
-    first_weight = "weights[attrs.first_weight + path_channel]"
-    helper_template = template
-    leading_argument = load_leading = ""
-    if pipelined:
-        dense_weight = f"Loaded && e == 0 ? leading : {dense_weight}"
-        first_weight = f"(Loaded ? leading : {first_weight})"
-        helper_template = "template<bool DenseAttributes, bool Loaded = false>\n"
-        leading_argument = ", Element leading = Element(0)"
-        load_leading = """__device__ __forceinline__ Element load_forward_leading_weight(const Element* row, int path, bool supported) {
-    Element value = 0;
-    // Keep the issued load ahead of its independent CG work.
-    if (row && supported)
-        asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(value) : "l"(row + path));
-    return value;
-}
-
-"""
-
-    dense_mix = f"""    if constexpr (DenseAttributes) {{
-        Element value = 0;
-        #pragma unroll
-        for (int e = 0; e < NUM_ELEMENTS; ++e)
-            value = fma(attrs.row[e], {dense_weight}, value);
-        return value;
-    }}
-"""
-    guard = "" if active_groups else "    if (attrs.first_weight < 0) return Element(0);\n"
-    leading = f"    Element value = attrs.first_value * {first_weight};\n"
-    if defer_single_scale and not pipelined:
-        leading = f"""    const Element leading = {first_weight};
-    if (!attrs.remaining) return leading;
-    Element value = attrs.first_value * leading;
-"""
-    sparse_mix = """    unsigned active = attrs.remaining;
-    while (active) {
-        const int element = __ffs(active) - 1;
-        const Index address = Index(element) * WEIGHT_SIZE + path_channel;
-        value = fma(attrs.row[element], weights[address], value);
-        active &= active - 1;
-    }
-"""
-    if shared_mix:
-        dense_mix = ""
-        sparse_mix = """    if (!attrs.remaining) return value;
-    #pragma unroll
-    for (int element = 0; element < NUM_ELEMENTS; ++element) {
-        if (attrs.remaining & (1u << element)) {
-            const Index address = Index(element) * WEIGHT_SIZE + path_channel;
-            value = fma(attrs.row[element], __ldg(weights + address), value);
-        }
-    }
-"""
-    weight_size = int(re.search(r"constexpr int WEIGHT_SIZE = (\d+);", unit)[1])
-    narrow_weight = int(elements[1]) * weight_size < 2**31
-    helper = Template("""struct ForwardAttributes {
-    const Element* row;
-    $index_type first_weight;
-    Element first_value;
-    unsigned remaining;
-};
-
-$loader${signature}__device__ __forceinline__ Element forward_weight(
-    const Element* weights, int path_channel, ForwardAttributes attrs$leading_argument
-) {
-${dense_mix}${guard}${leading}${sparse_mix}    return value;
-}
-
-""").substitute(index_type="int" if narrow_weight else "Index", loader=load_leading,
-                signature=helper_template, leading_argument=leading_argument, dense_mix=dense_mix,
-                guard=guard, leading=leading, sparse_mix=sparse_mix)
-    unit = unit.replace("struct SparseAttributes {", helper + "struct SparseAttributes {", 1)
-    switch = "    if (__any_sync(0xffffffffu, active != 0)) {"
-    assert unit.count(switch) == 1
-    first_index = "first_element" if narrow_weight else "Index(first_element)"
-    classify = f"""    const int first_element = __ffs(active) - 1;
-    const auto* row = attrs + (valid ? node : 0) * NUM_ELEMENTS;
-    const ForwardAttributes state{{
-        row, {first_index} * WEIGHT_SIZE,
-        active ? row[first_element] : Element(0), active & (active - 1)
-    }};
-"""
-    if not shared_mix:
-        classify += "    const bool dense = __all_sync(0xffffffffu, !valid || active == (1u << NUM_ELEMENTS) - 1);\n"
-    unit = unit.replace(switch, classify + switch, 1)
-
-    if defer_single_scale:
-        unit = re.sub(
-            r"store\(sg \+ index, ((?:output_sum|accumulator\.values)\[i\])\);",
-            "const Element scale = active && !state.remaining ? state.first_value : Element(1);\n"
-            r"                store(sg + index, \1 * scale);", unit, count=1)
-    if shared_mix:
-        return unit
-    return _specialize_forward_calls(unit, "dense")
-
-
-def _specialize_forward_unit(unit):
-    if not re.search(r"constexpr int NUM_ELEMENTS = [234];", unit):
-        return unit
-
-    groups = set()
-
-    def specialize(match):
-        name, body = match[2], match[3]
-        if "mix_weights(" not in body:
-            return match[0]
-        groups.add(name)
-        body = body.replace("mix_weights(", "forward_weights<DenseAttributes>(")
-        return "template<bool DenseAttributes>\n" + match[1] + body
-
-    unit = re.sub(r"(^__device__ [^\n]*?\b(group_\d+)\()(.*?^\})", specialize,
-                  unit, flags=re.MULTILINE | re.DOTALL)
-    if not groups:
-        return unit
-
-    helper = """template<bool DenseAttributes>
-__device__ __forceinline__ float2 forward_weights(
-    const Element* weights, const Element* rw, const Element* attrs, const Element* ra,
-    Index node, int path_channel, unsigned active
-) {
-    if constexpr (!DenseAttributes)
-        return mix_weights(weights, rw, attrs, ra, node, path_channel, active);
-    const auto* row = attrs + node * NUM_ELEMENTS;
-    float result = 0;
-    #pragma unroll
-    for (int element = 0; element < NUM_ELEMENTS; ++element) {
-        const Index address = Index(element) * WEIGHT_SIZE + path_channel;
-        result = fma(row[element], weights[address], result);
-    }
-    return {result, 0};
-}
-
-"""
-    unit = unit.replace("struct SparseAttributes {", helper + "struct SparseAttributes {", 1)
-    switch = "    if (__any_sync(0xffffffffu, active != 0)) {"
-    assert unit.count(switch) == 1
-    unit = unit.replace(switch, """    const bool dense_attributes = __all_sync(
-        0xffffffffu, !valid || active == (1u << NUM_ELEMENTS) - 1);
-""" + switch, 1)
-
-    return _specialize_forward_calls(unit, "dense_attributes", groups)
-
-
 def shard_projected_backward(source):
     """Reuse the native CTA body while separating weight-gradient atom ranges."""
     include = "#include <c10/cuda/CUDAGuard.h>"
@@ -1302,11 +1084,11 @@ def stage_packed_warp_inputs(source, direction, lanes, finish):
 
 
 SHARED_INPUT_PHASE = "    // Shared input phase"
-_REGISTER_GROUP = re.compile(r"(void register_group_(\d+)\([^\n]*\n)(.*?\n})", re.S)
-_INPUT_READ = re.compile(r"ws\.input\((\d+)\)")
+REGISTER_GROUP = re.compile(r"(void register_group_(\d+)\([^\n]*\n)(.*?\n})", re.S)
+INPUT_READ = re.compile(r"ws\.input\((\d+)\)")
 
 
-def _load_angular_row(first, width, offset, *, active=None):
+def load_angular_row(first, width, offset, *, active=None):
     owner = "raw." if active is None else ""
     direction_base = "bx_base" if active is None else "ws.bx.offset"
     present = f"{active} && " if active else ""
@@ -1325,7 +1107,7 @@ __device__ __forceinline__ void stage_input_row(RawFeatures raw, int first, int 
     const int lane = threadIdx.x % CHANNEL_TILE;
     const int row = threadIdx.x - lane;
     const int channel_begin = raw.channel - lane;
-""" + indent(_load_angular_row("first", "Width", "Offset"), "    ") + "\n}\n\n"
+""" + indent(load_angular_row("first", "Width", "Offset"), "    ") + "\n}\n\n"
 
 
 def shared_input_capacity(components, active_bytes, threads, element_size, shared_per_sm, registers_per_sm):
@@ -1357,15 +1139,15 @@ def place_shared_inputs(source, layout, widths, scalars, capacity, capacity_limi
     # Implicit scalar factors retain their original offsets in every window.
     pinned = {first for first, _, _, _ in rows if first < pinned_end}
     phases, reads, work = {}, Counter(), {}
-    for match in _REGISTER_GROUP.finditer(source):
+    for match in REGISTER_GROUP.finditer(source):
         group = int(match[2])
         head, *body = match[3].split(marker)
         if split_work:
             work[group] = match[3].count("\n")
-        if _INPUT_READ.search(head):
+        if INPUT_READ.search(head):
             return unchanged
         for phase, section in enumerate(body):
-            used = [owners[int(m[1])] for m in _INPUT_READ.finditer(section)]
+            used = [owners[int(m[1])] for m in INPUT_READ.finditer(section)]
             phases[group, phase] = set(used) | pinned
             reads.update(used)
     if not phases:
@@ -1474,18 +1256,18 @@ def place_shared_inputs(source, layout, widths, scalars, capacity, capacity_limi
             key = group, phase
             slots = placements[key]
             sections.append(fills.get(key, ""))
-            sections.append(_INPUT_READ.sub(lambda m: f"ws.input({slots[int(m[1])]})", section))
+            sections.append(INPUT_READ.sub(lambda m: f"ws.input({slots[int(m[1])]})", section))
         signature = match[1].replace("Element* output_seeds = nullptr)",
                                      "Element* output_seeds = nullptr, RawFeatures raw = {})")
         return signature + "".join(sections)
 
-    return _REGISTER_GROUP.sub(load_group, source), capacity, order, partition
+    return REGISTER_GROUP.sub(load_group, source), capacity, order, partition
 
 
 def shared_group_adjoints(source, capacity):
     """Rank adjoints by reusable updates and the number of groups they span."""
     savings, groups = Counter(), defaultdict(list)
-    for match in _REGISTER_GROUP.finditer(source):
+    for match in REGISTER_GROUP.finditer(source):
         counts = Counter(map(int, re.findall(r"ws\.add_input(?:_product(?:<true>)?)?\((\d+),", match[3])))
         for component, count in counts.items():
             savings[component] += count - 1
@@ -1494,7 +1276,7 @@ def shared_group_adjoints(source, capacity):
     return tuple(sorted(hot, key=lambda i: (-savings[i], min(groups[i]) - max(groups[i]), -len(groups[i]), i))[:capacity])
 
 
-def _whole_adjoint_exchange(source, rows, pitch, *, retired=False, channel_tile=32):
+def whole_adjoint_exchange(source, rows, pitch, *, retired=False, channel_tile=32):
     """Transpose one angular row of completed adjoints through shared memory."""
     # Input planes interleave warps, so all readers must finish before the transpose.
     stores = ["    if (Whole && (dx || drx)) __syncthreads();",
@@ -1520,7 +1302,7 @@ for (int c = 0; c < {width}; ++c)
             if (lane < channels) {{
 {indent(stage, '                ')}
             }}""" if retired else indent(stage, "            ")
-        store = _coalesced_row_store(width, offset, f"{tile}[item]", count=count)
+        store = coalesced_row_store(width, offset, f"{tile}[item]", count=count)
         stores.append(f"""        {{
 {stage}
             {sync}
@@ -1533,10 +1315,10 @@ for (int c = 0; c < {width}; ++c)
 
 
 def stream_window_adjoints(source, layout, widths):
-    return _whole_adjoint_exchange(source, angular_rows(layout, widths), max(widths.values()))
+    return whole_adjoint_exchange(source, angular_rows(layout, widths), max(widths.values()))
 
 
-def _coalesced_row_store(width, offset, tile, *, count="channels", index="index", scalar=False, exclusive=None):
+def coalesced_row_store(width, offset, tile, *, count="channels", index="index", scalar=False, exclusive=None):
     address = f"const auto {index} = atom * INPUT_SIZE + {offset} + channel_begin * {width} + item;"
     writes = (f"if (dx) dx[{index}] = value.x;\nif (drx) drx[{index}] = value.y;"
               if exclusive is None else
@@ -1547,13 +1329,13 @@ def _coalesced_row_store(width, offset, tile, *, count="channels", index="index"
     return indent(channel_tile_loop(width, guarded, component="c"), "            ")
 
 
-def _coalesced_adjoint_writes(rows, *, streamed=False, scalar=False, exclusive=None):
+def coalesced_adjoint_writes(rows, *, streamed=False, scalar=False, exclusive=None):
     stores = []
     count, index = ("count", "j") if scalar else ("active", "address") if streamed else ("channels", "index")
     tile = "gradient_tile" if scalar else "tile"
     for first, width, offset, channels in rows:
         guard = "" if streamed or scalar else f"if constexpr ({first + width} <= input_count) "
-        row = _coalesced_row_store(width, offset, f"{tile}[{first} * CHANNEL_TILE + item]",
+        row = coalesced_row_store(width, offset, f"{tile}[{first} * CHANNEL_TILE + item]",
                                    count=count, index=index, scalar=scalar, exclusive=exclusive)
         stores.append(f"""        {guard}{{
             const int {count} = min(CHANNEL_TILE, {channels} - channel_begin);
@@ -1582,7 +1364,7 @@ def coalesced_adjoint_stores(layout, widths, *, split=False):
                     "        auto* tile = reinterpret_cast<TwoFields*>(storage) +\n"
                     "            (threadIdx.x / CHANNEL_TILE) * input_count * CHANNEL_TILE;\n"
                     + "\n".join(stage) + "\n        __syncwarp();\n"
-                    + _coalesced_adjoint_writes(rows, exclusive="slice.parts == 1" if split else None)
+                    + coalesced_adjoint_writes(rows, exclusive="slice.parts == 1" if split else None)
                     + "\n    }\n")
     return fused_stores
 
@@ -1596,7 +1378,7 @@ def coalesced_adjoint_loads(layout, widths):
         active = "valid"
         if channels % 32:
             active = f"atom < atoms && item < min(CHANNEL_TILE, {channels} - channel_begin) * {width}"
-        loads.append("\n" + indent(_load_angular_row(first, width, offset, active=active), "        ") + "\n")
+        loads.append("\n" + indent(load_angular_row(first, width, offset, active=active), "        ") + "\n")
     return "".join(loads)
 
 
@@ -2102,31 +1884,11 @@ def stage_shared_input_adjoints(source, selected, components, base, *, primal=Fa
                           "da{dg.offset + WRITE_OUTPUT * OUTPUT_COMPONENTS * THREADS + SHARED_ADJOINT_ELEMENTS, local}", 1)
 
 
-def stage_private_primals(source, components, capacity):
-    """Move long-lived, infrequently read primal Jets into spare shared slots."""
-    register_walk = _REGISTER_GROUP.search(source)[3]
-    reads = {i: [] for i in range(components)}
-    for position, match in enumerate(_INPUT_READ.finditer(register_walk)):
-        reads[int(match[1])].append(position)
-    used = [i for i, positions in reads.items() if positions]
-    slots = sorted(used, key=lambda i: (len(reads[i]), reads[i][0] - reads[i][-1]))[:capacity]
-    if not slots:
-        return source, False
-    source = stage_shared_input_adjoints(source, slots, components, 0, primal=True)
-    shared = f"{2 * len(slots)} * THREADS * sizeof(Element)"
-    source = re.sub(r"(constexpr int SHARED_BYTES = \d+);", rf"\1 + {shared};", source, count=1)
-    start = source.index("static constexpr Cohort COHORTS[]")
-    end = source.index("};", start)
-    cohort = re.sub(r"(\{0, \d+, \d+, \d+, )\d+(, \d+, \d+\},)",
-                    r"\g<1>SHARED_BYTES\2", source[start:end], count=1)
-    return source[:start] + cohort + source[end:], True
-
-
 def write_retired_input_adjoints(source, layout, widths, channel_tile):
     """Transpose one completed angular row at a time through expired direction slots."""
     rows = angular_rows(layout, widths)
     pitch = max(row[1] for row in rows)
-    source = _whole_adjoint_exchange(source, rows, pitch, retired=True, channel_tile=channel_tile)
+    source = whole_adjoint_exchange(source, rows, pitch, retired=True, channel_tile=channel_tile)
     first = source.index("    if (Whole && (dx || drx)) __syncthreads();")
     end = source.index("    if (WRITE_OUTPUT && valid && dg)", first)
     source = source[:first] + source[first:end].replace(
@@ -2139,20 +1901,20 @@ def write_retired_input_adjoints(source, layout, widths, channel_tile):
     return source
 
 
-def _coalescing_reduces_sectors(rows):
+def coalescing_reduces_sectors(rows):
     elements = sum(width * channels for _, width, _, channels in rows)
     strided = sum(width * channels * min(width, 8) for _, width, _, channels in rows)
     return bool(rows) and strided >= 4 * elements
 
 
 def coalesced_streaming_fits(layout, widths):
-    return _coalescing_reduces_sectors(angular_rows(layout, widths))
+    return coalescing_reduces_sectors(angular_rows(layout, widths))
 
 
 _FINISH_INPUT_CALL = re.compile(r"ws\.finish_input\((\d+), Component\{[^}]+\}, raw\);")
 
 
-def _replace_finish_input(source, implementation, rows, *, complete=False, arguments=""):
+def replace_finish_input(source, implementation, rows, *, complete=False, arguments=""):
     positions = {first + i: (first, i) for first, width, _, _ in rows for i in range(width)}
     if complete and (not positions or {int(m[1]) for m in _FINISH_INPUT_CALL.finditer(source)} != positions.keys()):
         return None
@@ -2166,100 +1928,6 @@ def _replace_finish_input(source, implementation, rows, *, complete=False, argum
         return f"{match[0][:-2]}, {arguments}{first}, {component});"
 
     return _FINISH_INPUT_CALL.sub(stage_store, source)
-
-
-def stage_streamed_adjoint_writeback(source, layout, widths, bounds, minimum_blocks):
-    """Save completed adjoints in shared memory, then write each irrep contiguously."""
-    rows = angular_rows(layout, widths)
-    staged = _replace_finish_input(source, """    __device__ __forceinline__ void finish_input(int i, Component c, RawFeatures raw,
-                                                   int first, int component) const {
-        if ((raw.dx || raw.drx) && raw.channel < c.channels) {
-            const int lane = threadIdx.x % CHANNEL_TILE;
-            auto* tile = reinterpret_cast<TwoFields*>(storage)
-                + (threadIdx.x / CHANNEL_TILE) * INPUT_COMPONENTS * CHANNEL_TILE;
-            tile[first * CHANNEL_TILE + lane * c.stride + component] = dx.read(i);
-        }
-    }""", rows, complete=True)
-    if staged is None:
-        return source
-    source = staged
-    if minimum_blocks:
-        source = source.replace(f"__global__ {bounds} void contract(",
-                                f"__global__ __launch_bounds__(THREADS, {minimum_blocks}) void contract(", 1)
-    source = source.replace("constexpr int SHARED_BYTES = 0;",
-                            "constexpr int SHARED_BYTES = 2 * THREADS * INPUT_COMPONENTS * sizeof(Element);", 1)
-    begin = source.index("static constexpr Cohort COHORTS[]")
-    end = source.index("};", begin)
-    cohort = re.sub(r"(\{0, \d+, \d+, \d+, )0(, 0, \d+\},)", r"\g<1>SHARED_BYTES\2",
-                    source[begin:end], count=1)
-    source = source[:begin] + cohort + source[end:]
-    flush = """    if (atom < atoms && (dx || drx)) {
-        __syncwarp();
-        const auto* tile = reinterpret_cast<const TwoFields*>(storage)
-            + (threadIdx.x / CHANNEL_TILE) * INPUT_COMPONENTS * CHANNEL_TILE;
-"""
-    flush += _coalesced_adjoint_writes(rows, streamed=True) + "\n    }\n"
-    guard = "    if (REVERSE && !STREAM_GRADIENTS && valid && (dx"
-    return source.replace(guard, flush + guard, 1)
-
-
-def stage_short_adjoint_writeback(source, bounds, minimum_blocks, layout, widths):
-    rows = angular_rows(layout, widths)
-    if not _coalescing_reduces_sectors(rows):
-        return source
-
-    # Store the tile through shared memory with one or two atom rows per block.
-    kernel = f"__global__ {bounds} void contract("
-    staged_bounds = f"__launch_bounds__(2 * THREADS, {max(1, minimum_blocks // 2)})"
-    source = source.replace(kernel, f"__global__ {staged_bounds} void contract(", 1)
-    source = source.replace("BatchIndex(blockIdx.x) * (THREADS / CHANNEL_TILE)",
-                            "BatchIndex(blockIdx.x) * (int(blockDim.x) / CHANNEL_TILE)", 1)
-    staging_bytes = "2 * THREADS * INPUT_COMPONENTS * sizeof(Element)"
-    source = re.sub(
-        r"^    C10_CUDA_CHECK\(cudaFuncSetAttribute\(contract, cudaFuncAttributePreferredSharedMemoryCarveout, [^)]+\)\);\n",
-        "", source, count=1, flags=re.MULTILINE,
-    )
-    source = source.replace(
-        "cudaFuncAttributeMaxDynamicSharedMemorySize, SHARED_BYTES)",
-        f"cudaFuncAttributeMaxDynamicSharedMemorySize, SHARED_BYTES + {staging_bytes})",
-        1,
-    )
-    source = source.replace("(&ctas, contract, THREADS, COHORTS[i].shared)",
-                            "(&ctas, contract, THREADS, COHORTS[i].shared "
-                            "+ THREADS * INPUT_COMPONENTS * sizeof(Element))")
-    raw = "const RawFeatures raw{x, rx, bx, dx, drx, atom, channel, valid};"
-    source = source.replace(
-        raw, raw + "\n    Element* const gradient_tile = storage + launch.shared / sizeof(Element) + "
-        "(threadIdx.x / CHANNEL_TILE) * INPUT_COMPONENTS * CHANNEL_TILE;", 1,
-    )
-    source = _replace_finish_input(source, """    __device__ __forceinline__
-    void finish_input(int i, Component c, RawFeatures raw, Element* tile, int first, int component) const {
-        if (raw.dx && c.contains(raw.channel)) {
-            const int lane = threadIdx.x % CHANNEL_TILE;
-            tile[first * CHANNEL_TILE + lane * c.stride + component] = dx.read(i).x;
-        }
-    }""", rows, arguments="gradient_tile, ")
-    begin = source.index("void register_group_0(")
-    end = source.index(") {", begin)
-    source = source[:end] + ", Element* gradient_tile = nullptr" + source[end:]
-    source = source.replace("PRIVATE_PLANES ? local_planes : nullptr, raw);",
-                            "PRIVATE_PLANES ? local_planes : nullptr, raw, gradient_tile);")
-    source = source.replace("if constexpr (STREAM_GRADIENTS) {", "{")
-    stores = _coalesced_adjoint_writes(rows, scalar=True)
-    code = "    if (dx && atom < atoms) {\n        __syncwarp();\n" + stores + "\n    }\n"
-    begin = source.index("    if (REVERSE && !STREAM_GRADIENTS && valid && (dx")
-    end = source.index("    if (WRITE_OUTPUT && valid && dg)", begin)
-    source = source[:begin] + code + source[end:]
-    return source.replace(
-        "contract<<<dim3(tiles, launch.channel_tiles, launch.slices), THREADS, launch.shared,",
-        "const Index owner_ctas = tiles * launch.channel_tiles;\n"
-        "                const int rows = 1 + (owner_ctas > 2 * launch.resident);\n"
-        "                const int threads = rows * THREADS;\n"
-        "                const auto blocks = (tiles + rows - 1) / rows;\n"
-        "                contract<<<dim3(blocks, launch.channel_tiles, launch.slices), threads, "
-        "launch.shared + threads * INPUT_COMPONENTS * sizeof(Element),",
-        1,
-    )
 
 
 def specialize_band_schedule(source, bounds, layout, widths, minimum_ctas,
@@ -2510,7 +2178,7 @@ def group_kernels(tables, stage, *, pairs=None, forward_throughput=True, share_p
     if stage not in ("forward", "backward", "double_backward"):
         raise ValueError(f"Unsupported CG stage {stage!r}")
     forward = stage == "forward"
-    emit = _forward_body if forward else _reverse_derivative_tree
+    emit = forward_body if forward else reverse_derivative_tree
     options = (dict(forward_options, prefetch_weights=forward_throughput) if forward else
                dict(second=stage == "double_backward", share_parameter_roots=share_parameter_roots))
     input_parameter = input_row = input_argument = ""
@@ -2532,7 +2200,7 @@ def group_kernels(tables, stage, *, pairs=None, forward_throughput=True, share_p
         if forward:
             options["launched_limit"] = 0 if launched_limits is None else launched_limits[index]
         elif adjoints is not None:
-            options["input_adjoint"] = lambda component, mapping=adjoints[index]: _input_adjoint(mapping[component])
+            options["input_adjoint"] = lambda component, mapping=adjoints[index]: input_adjoint(mapping[component])
         code.extend(emit(nodes[n0:n1], roots[p0:p1], rows, edges, data.get("CG_FACTORS"), pairs, **options))
         code.append("}")
         definitions.append("\n".join(code))
@@ -2541,7 +2209,7 @@ def group_kernels(tables, stage, *, pairs=None, forward_throughput=True, share_p
     return "\n\n".join(definitions), "\n".join(dispatch)
 
 
-def _symmetric_edges(edges):
+def symmetric_edges(edges):
     products = defaultdict(list)
     for a, b, coefficient in edges:
         products[min(a, b), max(a, b)].append(float(coefficient[8:-1]))
@@ -2551,11 +2219,11 @@ def _symmetric_edges(edges):
             yield a, b, f"Element({coefficient:.17g})"
 
 
-def _factored_row(output, edges, lhs, rhs, value, operand=None, *, same_input=False, direction=None,
+def factored_row(output, edges, lhs, rhs, value, operand=None, *, same_input=False, direction=None,
                   factor_operands=False, balance_values=False):
     """Lower one CG row for its value and optional input direction."""
     if same_input:
-        edges = _symmetric_edges(edges)
+        edges = symmetric_edges(edges)
     operand = operand or (lambda index: f"feature[{index}]")
     terms = coefficients_by_magnitude(
         (lhs - left if lhs < 0 else lhs + left, rhs + right, coefficient)
@@ -2624,7 +2292,7 @@ def _factored_row(output, edges, lhs, rhs, value, operand=None, *, same_input=Fa
     return lines
 
 
-def _root_weight_mix(limits, channels, attribute, register_attributes, scale_output, wide_attributes, *,
+def root_weight_mix(limits, channels, attribute, register_attributes, scale_output, wide_attributes, *,
                      preloaded=False, attribute_tile=0, complete_attributes=0, warp_attributes=False,
                      cache_weights=False):
     mixes = {offset: f"mixed_{i}" for i, offset in enumerate(limits)}
@@ -2780,7 +2448,7 @@ def cached_scope(nodes, roots, cached):
     return [node for node in nodes if node[0] in retained], keys
 
 
-def _signed_cg_rows(left, right, left_width, right_width, rows):
+def signed_cg_rows(left, right, left_width, right_width, rows):
     """Factor equal-magnitude coefficients within a pair of angular components."""
     result = []
     for edges in rows:
@@ -2808,11 +2476,11 @@ def _signed_cg_rows(left, right, left_width, right_width, rows):
 
 def raw_product_resources(left, right, left_width, right_width, rows):
     """Price each reusable signed product and its nonshared linear applications."""
-    expressions = _signed_cg_rows(left, right, left_width, right_width, rows)
+    expressions = signed_cg_rows(left, right, left_width, right_width, rows)
     return sum(map(len, expressions)), {key: len(key) for row in expressions for key, _ in row}
 
 
-def _raw_product_families(nodes, rows, edges, widths, excluded, operand, group_rows):
+def raw_product_families(nodes, rows, edges, widths, excluded, operand, group_rows):
     """Reuse the products in each angular row before opening the next row."""
     parents = {left for _, left, *_ in nodes if left >= 0}
     families = defaultdict(list)
@@ -2828,14 +2496,14 @@ def _raw_product_families(nodes, rows, edges, widths, excluded, operand, group_r
         owners = defaultdict(set)
         for start, width, row in family:
             block = cg_rows(rows, edges, row, width)
-            signed = _signed_cg_rows(left, right, widths[left], widths[right], block)
+            signed = signed_cg_rows(left, right, widths[left], widths[right], block)
             family_rows.extend((abs(i - width // 2), start + i, start, entry)
                                for i, entry in enumerate(signed))
             for entry in signed:
                 for key, _ in entry:
                     owners[key].add(start)
             for terms in block:
-                original.extend(_factored_row("p", terms, ~left, right, str, str,
+                original.extend(factored_row("p", terms, ~left, right, str, str,
                                               same_input=left == right, factor_operands=True))
 
         before = sum(line.count("fma(") + line.count(" * ") for line in original)
@@ -2876,9 +2544,9 @@ def private_cg_work(nodes, roots, rows, edges, widths, group_rows):
     consumers = defaultdict(list)
     for root in roots:
         consumers[root[0]].append(root)
-    consumers = {slot: _group_root_weights(items) for slot, items in consumers.items()}
-    merged = _merge_leaf_roots(nodes, consumers, rows, edges, str, str)
-    products, _ = _raw_product_families(nodes, rows, edges, widths, merged.keys(), str, group_rows)
+    consumers = {slot: group_root_weights(items) for slot, items in consumers.items()}
+    merged = merge_leaf_roots(nodes, consumers, rows, edges, str, str)
+    products, _ = raw_product_families(nodes, rows, edges, widths, merged.keys(), str, group_rows)
     work = 0
 
     def operations(lines):
@@ -2891,7 +2559,7 @@ def private_cg_work(nodes, roots, rows, edges, widths, group_rows):
         elif start in products:
             work += operations(products[start])
         else:
-            work += sum(operations(_factored_row("p", terms, lhs, rhs, str, str,
+            work += sum(operations(factored_row("p", terms, lhs, rhs, str, str,
                                                 same_input=lhs < 0 and ~lhs == rhs, factor_operands=True))
                         for terms in cg_rows(rows, edges, row, width))
     work += sum(len(items) - 1 + width for slot, targets in consumers.items() if slot not in merged
@@ -2899,7 +2567,7 @@ def private_cg_work(nodes, roots, rows, edges, widths, group_rows):
     return work
 
 
-def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefetch_weights=True, prefix_slots=8,
+def forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefetch_weights=True, prefix_slots=8,
                   prefix_intervals=False, hot_pairs=None, cached_prefixes=None, inline_weights=False,
                   warp_attributes=False, wide_attributes=False, register_attributes=0, feature_prefix=0,
                   balance_values=False, preloaded_rows=False, attribute_tile=0,
@@ -2914,9 +2582,9 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
     live_nodes = [(start, -1 if start in cached_values else left, right, size, row)
                   for start, left, right, size, row in nodes] if cached_values else nodes
     if prefix_intervals:
-        slots = _allocate_live_prefixes(live_nodes, rows, edges, prefix_slots)
+        slots = allocate_live_prefixes(live_nodes, rows, edges, prefix_slots)
     else:
-        slots = _live_prefix_slots(live_nodes, prefix_slots)
+        slots = live_prefix_slots(live_nodes, prefix_slots)
     pair_components = {start + i for start, pair in (pairs or {}).items()
                        for i in range(len(pair.block["output_offsets"]) - 1)}
     emitted_pairs = set()
@@ -2937,7 +2605,7 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
                 code.extend(f"    const Element pair_p{index+i} = valid ? "
                             f"__ldcg(cached_pairs + {start+i} * HOT_STRIDE) : Element(0);" for i in range(width))
             else:
-                code.extend(_pair_rows(index, pairs[index]))
+                code.extend(pair_rows(index, pairs[index]))
             emitted_pairs.add(index)
 
     if launched_limit:
@@ -2950,7 +2618,7 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
     first_load = len(code)
     if slots:
         code.append("    volatile Element* shared_prefix = workspace + threadIdx.x + (INPUT_COMPONENTS + OUTPUT_COMPONENTS) * THREADS;")
-    scales, factor_code = _factor_code(roots, factors) if factors else ({}, [])
+    scales, factor_code = emit_factor_code(roots, factors) if factors else ({}, [])
     if not feature_prefix:
         code.extend(factor_code)
     mixed = None
@@ -2965,7 +2633,7 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
         attribute = (lambda e: f"__shfl_sync(0xffffffffu, lane_attribute, {e})") if warp_attributes else (
             lambda e: f"attrs[node * NUM_ELEMENTS + {e}]"
         )
-        mixed, mix_code = _root_weight_mix(source_limits, inline_weights, attribute, register_attributes,
+        mixed, mix_code = root_weight_mix(source_limits, inline_weights, attribute, register_attributes,
                                            bool(feature_prefix or preloaded_rows), wide_attributes, preloaded=preloaded_rows,
                                            attribute_tile=attribute_tile, complete_attributes=complete_attributes,
                                            warp_attributes=warp_attributes, cache_weights=cache_weights)
@@ -2989,16 +2657,16 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
     for root in roots:
         consumers[root[0]].append(root)
     consumers = {
-        node: (_group_root_weights(node_roots) if prefetch_weights else
+        node: (group_root_weights(node_roots) if prefetch_weights else
                [(slot, [weight], limit, out, size) for slot, weight, limit, out, size in node_roots])
         for node, node_roots in consumers.items()
     }
     for slot in sorted(i for i in consumers if i < 0):
         emit_pair(~slot)
-        code.extend(_forward_roots(consumers[slot], value))
+        code.extend(forward_roots(consumers[slot], value))
     unmaterialized = {node: roots for node, roots in consumers.items() if node not in cached_values}
-    merged = _merge_leaf_roots(live_nodes, unmaterialized, rows, edges, value, operand)
-    prefetch = _weight_prefetch(nodes, roots, rows) if prefetch_weights and not inline_weights else {}
+    merged = merge_leaf_roots(live_nodes, unmaterialized, rows, edges, value, operand)
+    prefetch = weight_prefetch(nodes, roots, rows) if prefetch_weights and not inline_weights else {}
     first_row = "weights + Index(__ffs(active) - 1) * WEIGHT_SIZE + channel"
     if not launched_limit:
         first_row = f"valid && active ? {first_row} : nullptr"
@@ -3016,7 +2684,7 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
         }
     products, fma_delta = {}, 0
     if raw_widths and inline_weights and not (pairs or slots):
-        products, fma_delta = _raw_product_families(
+        products, fma_delta = raw_product_families(
             nodes, rows, edges, raw_widths, merged.keys() | cached_values.keys(), operand, group_raw_products)
     position = 0
     for phase, (start, lhs, rhs, size, row), node_roots in topological_lifetimes(nodes, consumers):
@@ -3026,7 +2694,7 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
             continue
         if phase == ROOT:
             if start not in merged or start in cached_values:
-                code.extend(_forward_roots(node_roots, value))
+                code.extend(forward_roots(node_roots, value))
             continue
         if projected_limits is None:
             code.extend(prefetch.get(position, ()))
@@ -3061,7 +2729,7 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
             operands = lambda i: loaded[i] if i in loaded else value(i)
         for out, terms in enumerate(row_edges, start):
             code.append(f"    Element p{out} = 0;")
-            code.extend(_factored_row(f"p{out}", terms, lhs, rhs, operands, operand,
+            code.extend(factored_row(f"p{out}", terms, lhs, rhs, operands, operand,
                                       same_input=lhs < 0 and ~lhs == rhs, factor_operands=inline_weights,
                                       balance_values=balance_values))
             if out in slots:
@@ -3072,7 +2740,7 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
         code.extend(("    if (output_scale != Element(1)) {", "        #pragma unroll",
                      "        for (int i = 0; i < OUTPUT_COMPONENTS; ++i) output_sum[i] *= output_scale;",
                      "    }"))
-    loads, loaded = _forward_weight_loads(code, first_load, projected_limits, weight_batch,
+    loads, loaded = forward_weight_loads(code, first_load, projected_limits, weight_batch,
                                           defer_single_scale, launched_limit)
     if loaded and not prefetch:
         loads[first_load].insert(0, first_weight_row)
@@ -3087,7 +2755,7 @@ def _forward_body(nodes, roots, rows, edges, factors=None, pairs=None, *, prefet
     return result
 
 
-def _weight_prefetch(nodes, roots, rows):
+def weight_prefetch(nodes, roots, rows):
     positions = {start: i for i, (start, _, _, _, _) in enumerate(nodes)}
     work = [rows[row + width] - rows[row] for _, _, _, width, row in nodes]
     prefetch = defaultdict(list)
@@ -3103,7 +2771,7 @@ def _weight_prefetch(nodes, roots, rows):
     return {i: lines for i, lines in prefetch.items() if lines}
 
 
-def _forward_weight_loads(code, start, limits, batch, defer_single_scale, launched_limit):
+def forward_weight_loads(code, start, limits, batch, defer_single_scale, launched_limit):
     """Keep at most eight weights live through their final actual root use."""
     loads, loaded = defaultdict(list), {}
     if limits is None:
@@ -3127,7 +2795,7 @@ def _forward_weight_loads(code, start, limits, batch, defer_single_scale, launch
             live = [end for end in live if end >= start]
             live.extend(uses[weight][-1] for weight in group)
             if batch > 1:
-                loads[start].extend(_blend_forward_weights(group, limit, defer_single_scale, launched_limit))
+                loads[start].extend(blend_forward_weights(group, limit, defer_single_scale, launched_limit))
                 loaded.update((weight, f"mixed_{weight}") for weight in group)
             else:
                 weight, = group
@@ -3139,9 +2807,9 @@ def _forward_weight_loads(code, start, limits, batch, defer_single_scale, launch
     return loads, loaded
 
 
-def _blend_forward_weights(weights, support, defer_single_scale, launched_limit):
+def blend_forward_weights(weights, support, defer_single_scale, launched_limit):
     code = [*(f"    Element mixed_{weight} = 0;" for weight in weights),
-            _forward_scope(support, launched_limit, "first_weight_row")]
+            forward_scope(support, launched_limit, "first_weight_row")]
     code.extend(f'        asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(mixed_{weight}) '
                 f': "l"(first_weight_row + {weight}));' for weight in weights)
     blend = [f"        mixed_{weight} *= state.first_value;" for weight in weights]
@@ -3156,25 +2824,25 @@ def _blend_forward_weights(weights, support, defer_single_scale, launched_limit)
     return [*code, *blend, "    }"]
 
 
-def _pair_edges(pair):
+def pair_edges(pair):
     block = pair.block
     edges = tuple((left, right, f"Element({c:.17g})") for left, right, c in zip(
         block["left_components"], block["right_components"], block["coefficients"], strict=True))
     offsets = block["output_offsets"]
     for begin, end in zip(offsets[:-1], offsets[1:], strict=True):
-        yield _physical_row(edges[begin:end], ~pair.left, pair.right)
+        yield physical_row(edges[begin:end], ~pair.left, pair.right)
 
 
-def _pair_rows(start, pair):
+def pair_rows(start, pair):
     code = []
-    for out, edges in enumerate(_pair_edges(pair), start):
+    for out, edges in enumerate(pair_edges(pair), start):
         name = f"pair_p{out}"
         code.append(f"    Element {name} = 0;")
-        code.extend(_factored_row(name, edges, ~pair.left, pair.right, lambda j: f"feature[{~j}]"))
+        code.extend(factored_row(name, edges, ~pair.left, pair.right, lambda j: f"feature[{~j}]"))
     return code
 
 
-def _group_root_weights(roots):
+def group_root_weights(roots):
     weights_by_output = defaultdict(list)
     for slot, weight, limit, out, size in roots:
         weights_by_output[slot, limit, out, size].append(weight)
@@ -3192,18 +2860,18 @@ class _ForwardMix:
     body: list[str]
 
     def render(self, scales, mixed, loaded, launched_limit):
-        value = " + ".join(_forward_weight(weight, scales, mixed, loaded) for weight in self.weights)
-        return "\n".join((_forward_scope(self.limit, launched_limit, "valid"),
+        value = " + ".join(forward_weight(weight, scales, mixed, loaded) for weight in self.weights)
+        return "\n".join((forward_scope(self.limit, launched_limit, "valid"),
                           f"        const Element {self.result} = {value};", *self.body, "    }"))
 
 
-def _forward_scope(support, launched_limit, valid):
+def forward_scope(support, launched_limit, valid):
     if launched_limit:
         return f"    if (channel < {support}) {{" if support < launched_limit else "    {"
     return f"    if ({valid} && channel < {support}) {{"
 
 
-def _forward_roots(roots, value):
+def forward_roots(roots, value):
     code = []
     for slot, weights, limit, out, size in roots:
         body = []
@@ -3214,22 +2882,22 @@ def _forward_roots(roots, value):
     return code
 
 
-def _merge_leaf_roots(nodes, consumers, rows, edges, value, operand):
+def merge_leaf_roots(nodes, consumers, rows, edges, value, operand):
     """Combine either input of the terminal CG when the other input is shared."""
-    families = _terminal_families(nodes, consumers, right_first=True)
+    families = terminal_families(nodes, consumers, right_first=True)
 
     def value_cost(row_edges):
         return sum(len(row) + len({c for _, _, c in row}) + 1 for row in row_edges)
 
     updates, live = {}, [0] * len(nodes)
-    proposals = _rank_terminal_families(families, rows, edges, value_cost, 1, orient=False)
+    proposals = rank_terminal_families(families, rows, edges, value_cost, 1, orient=False)
     for group, proposal in enumerate(proposals):
         _, (fixed_right, fixed, _, _, limit, output), allowed, row_edges, columns, work = proposal
         leaves = [item for item in allowed if item[0] not in updates]
         width = len(columns)
         if len(leaves) < 2 or (len(leaves) - 1) * work <= len(leaves) * width:
             continue
-        if not _reserve_terminal_registers(live, leaves, width, 32):
+        if not reserve_terminal_registers(live, leaves, width, 32):
             continue
 
         def combined(column):
@@ -3252,15 +2920,15 @@ def _merge_leaf_roots(nodes, consumers, rows, edges, value, operand):
                 for component, es in enumerate(row_edges):
                     total = f"merged_output_{group}_{component}"
                     body.append(f"        Element {total} = 0;")
-                    terms = (_factored_row(total, es, 0, ~fixed, combined, operand) if fixed_right else
-                             _factored_row(total, es, fixed, 0, value, combined))
+                    terms = (factored_row(total, es, 0, ~fixed, combined, operand) if fixed_right else
+                             factored_row(total, es, fixed, 0, value, combined))
                     body.extend("    " + line for line in terms)
                     body.append(f"        output_sum[{output + component}] += {total};")
             updates[index] = [*lines, _ForwardMix(weight, limit, "w", body)]
     return updates
 
 
-def _live_prefix_slots(nodes, budget):
+def live_prefix_slots(nodes, budget):
     """Reserve shared slots for prefixes used late by several descendants."""
     use = defaultdict(list)
     for i, (_, parent, _, _, _) in enumerate(nodes):
@@ -3278,7 +2946,7 @@ def _live_prefix_slots(nodes, budget):
     return slots
 
 
-def _allocate_live_prefixes(nodes, rows, edges, budget):
+def allocate_live_prefixes(nodes, rows, edges, budget):
     """Allocate shared memory to angular values with the longest live intervals."""
     produced, consumers = {}, defaultdict(set)
     for i, (start, parent, _, width, row) in enumerate(nodes):
@@ -3303,7 +2971,7 @@ def _allocate_live_prefixes(nodes, rows, edges, budget):
     return slots
 
 
-def _factor_code(roots, factors):
+def emit_factor_code(roots, factors):
     products, scales, code = {}, {}, []
     for _, weight, *_ in roots:
         raw, coefficient = factors[weight]
@@ -3322,7 +2990,7 @@ def _factor_code(roots, factors):
     return scales, code
 
 
-def _forward_weight(weight, scales, mixed, loaded):
+def forward_weight(weight, scales, mixed, loaded):
     if weight in loaded:
         mix = loaded[weight]
     else:
@@ -3331,22 +2999,22 @@ def _forward_weight(weight, scales, mixed, loaded):
     return mix + (scales.get(weight, "") if scales else "")
 
 
-def _physical_row(edges, left, right):
+def physical_row(edges, left, right):
     if left < 0 and ~left == right:
-        return tuple(_symmetric_edges(edges))
+        return tuple(symmetric_edges(edges))
     return edges
 
 
-def _shared_first_roots(roots, value, factors):
+def shared_first_roots(roots, value, factors):
     """Form one feature adjoint per CG output and retain every parameter adjoint."""
-    groups = _group_root_weights(roots)
+    groups = group_root_weights(roots)
     if all(len(weights) == 1 for _, weights, *_ in groups):
-        return _reverse_roots(roots, value, factors)
+        return reverse_roots(roots, value, factors)
 
     code = []
     for slot, weights, limit, out, size in groups:
         if len(weights) == 1:
-            code.extend(_reverse_roots([(slot, weights[0], limit, out, size)], value, factors))
+            code.extend(reverse_roots([(slot, weights[0], limit, out, size)], value, factors))
             continue
         components = [(slot - i if slot < 0 else slot + i, out + i) for i in range(size)]
         code.extend((
@@ -3370,7 +3038,7 @@ def _shared_first_roots(roots, value, factors):
             ))
             if factor:
                 code.append(f"                summed_weight = fma(weight_value, {factor[0]}, summed_weight);")
-                code.extend(_factor_gradients(factor, "weight_value"))
+                code.extend(factor_gradients(factor, "weight_value"))
             else:
                 code.append("                summed_weight += weight_value;")
             code.extend((
@@ -3387,7 +3055,7 @@ def _shared_first_roots(roots, value, factors):
     return code
 
 
-def _transpose_products(products, seeds, write):
+def transpose_products(products, seeds, write):
     """Reuse output seeds across physical pairs in either transpose."""
     single = defaultdict(list)
     lines = []
@@ -3412,7 +3080,7 @@ def _transpose_products(products, seeds, write):
     return lines
 
 
-def _transpose_adjoint_products(products, seed, value, targets, *, direction_seed=None, direction=None):
+def transpose_adjoint_products(products, seed, value, targets, *, direction_seed=None, direction=None):
     if direction_seed is None:
         seeds = {"seed": seed}
         operands = {"seed": value}
@@ -3437,10 +3105,10 @@ def _transpose_adjoint_products(products, seed, value, targets, *, direction_see
                     code.append(f"            {target} = {result};")
         return code
 
-    return _transpose_products(products, seeds, write)
+    return transpose_products(products, seeds, write)
 
 
-def _order_pair_forest(heads, children, operands, widths):
+def order_pair_forest(heads, children, operands, widths):
     """Visit the branches that release the most live operands first."""
     work = {}
 
@@ -3480,7 +3148,7 @@ def _order_pair_forest(heads, children, operands, widths):
     return reorder(heads)
 
 
-def _pair_forest_pressure(heads, children, operands, widths):
+def pair_forest_pressure(heads, children, operands, widths):
     """Estimate pair and ancestor components live together in a DFS."""
     events = tuple(depth_first_lifetimes(heads, lambda node: children.get(node[0], ())))
     remaining = Counter(i for phase, node, _ in events if phase == ENTER for i in operands[node[0]])
@@ -3506,7 +3174,7 @@ def _pair_forest_pressure(heads, children, operands, widths):
     return peak, total
 
 
-def _schedule_pair_forest(heads, children, pairs):
+def schedule_pair_forest(heads, children, pairs):
     """Order the forest by live pair and ancestor components and return its peak."""
     widths = {key: pair.block["shape"][0] for key, pair in (pairs or {}).items()}
     operands = {}
@@ -3514,19 +3182,19 @@ def _schedule_pair_forest(heads, children, pairs):
         start, lhs, rhs, _, _ = node
         sources = dict.fromkeys((~lhs, rhs)) if lhs < 0 else (rhs,)
         operands[start] = tuple(index for index in sources if index in widths)
-    original = _pair_forest_pressure(heads, children, operands, widths)
+    original = pair_forest_pressure(heads, children, operands, widths)
     if not widths:
         return original[0]
     ordered_children = dict(children)
-    ordered_heads = _order_pair_forest(heads, ordered_children, operands, widths)
-    candidate = _pair_forest_pressure(ordered_heads, ordered_children, operands, widths)
+    ordered_heads = order_pair_forest(heads, ordered_children, operands, widths)
+    candidate = pair_forest_pressure(ordered_heads, ordered_children, operands, widths)
     if candidate < original:
         heads[:] = ordered_heads
         children.update(ordered_children)
     return min(original, candidate)[0]
 
 
-def _pair_lifetimes(events, pairs):
+def pair_lifetimes(events, pairs):
     """A packed pair lives from its first operand read to its final adjoint update."""
     order, uses, last_update = [], defaultdict(list), {}
 
@@ -3546,7 +3214,7 @@ def _pair_lifetimes(events, pairs):
     return order, uses, last_update
 
 
-def _derivative_forest(nodes, roots):
+def derivative_forest(nodes, roots):
     children = defaultdict(list)
     heads = []
     for node in nodes:
@@ -3561,7 +3229,7 @@ def _derivative_forest(nodes, roots):
     return heads, children, consumers
 
 
-def _emit_reverse_tree(events, consumers, rows, edges, prepare, finish, merged,
+def emit_reverse_tree(events, consumers, rows, edges, prepare, finish, merged,
                        emit_row, emit_roots, transpose):
     """Emit each branch and close its adjoint before visiting a sibling."""
     code = []
@@ -3580,7 +3248,7 @@ def _emit_reverse_tree(events, consumers, rows, edges, prepare, finish, merged,
                 code.extend(merged[start])
                 continue
             code.append("    {")
-            output_rows = [(out, _physical_row(terms, lhs, rhs))
+            output_rows = [(out, physical_row(terms, lhs, rhs))
                            for out, terms in enumerate(cg_rows(rows, edges, row, size), start)]
             for out, terms in output_rows:
                 code.extend(emit_row(out, lhs, rhs, terms))
@@ -3593,25 +3261,25 @@ def _emit_reverse_tree(events, consumers, rows, edges, prepare, finish, merged,
     return code
 
 
-def _input_adjoint(component):
+def input_adjoint(component):
     return f"feature_sum[{component}]"
 
 
-def _reverse_derivative_tree(nodes, roots, rows, edges, factors, pairs=None, *, second=False,
-                             share_parameter_roots=False, input_adjoint=_input_adjoint, packed_input=False):
+def reverse_derivative_tree(nodes, roots, rows, edges, factors, pairs=None, *, second=False,
+                             share_parameter_roots=False, input_adjoint=input_adjoint, packed_input=False):
     """Lower the shared CG tree with the derivative's live fields."""
     from ..couplings import scalar_terms
 
-    heads, children, consumers = _derivative_forest(nodes, roots)
+    heads, children, consumers = derivative_forest(nodes, roots)
     terminal_capacity = 48
     if second:
-        live_components = _schedule_pair_forest(heads, children, pairs)
+        live_components = schedule_pair_forest(heads, children, pairs)
         # Leave half the register file per lane for each window's short-lived operands.
         terminal_capacity = max(terminal_capacity, 128 - 4 * live_components)
     events = tuple(depth_first_lifetimes(heads, lambda node: children[node[0]],
                                          lambda node: consumers.get(node[0])))
-    order, used, last_update = _pair_lifetimes(events, pairs)
-    pair_fields, prepare, finish, paired, slots = _pair_adjoint_code(
+    order, used, last_update = pair_lifetimes(events, pairs)
+    pair_fields, prepare, finish, paired, slots = pair_adjoint_code(
         pairs, used, last_update, second=second, input_adjoint=input_adjoint, packed_input=packed_input)
     factor_code, factor_values = scalar_terms(roots, factors, tangents=second) if factors else ([], {})
 
@@ -3647,23 +3315,23 @@ def _reverse_derivative_tree(nodes, roots, rows, edges, factors, pairs=None, *, 
         if second:
             fields.append(f"    Element r{out} = 0, ar{out} = 0;")
             direction = f"r{out}", tangent, right_direction
-        return fields + _factored_row(f"p{out}", terms, lhs, rhs, value, right_value, direction=direction)
+        return fields + factored_row(f"p{out}", terms, lhs, rhs, value, right_value, direction=direction)
 
     def emit_roots(group):
         if not second and share_parameter_roots:
-            return _shared_first_roots(group, value, factor_values)
-        return _reverse_roots(group, value, factor_values, tangent=tangent if second else None,
+            return shared_first_roots(group, value, factor_values)
+        return reverse_roots(group, value, factor_values, tangent=tangent if second else None,
                               input_adjoint=input_adjoint)
 
     def transpose(products):
         if second:
-            return _transpose_adjoint_products(
+            return transpose_adjoint_products(
                 products, lambda i: f"a{i}", value, targets,
                 direction_seed=lambda i: f"ar{i}", direction=tangent,
             )
-        return _transpose_adjoint_products(products, adjoint, value, lambda i: (adjoint(i),))
+        return transpose_adjoint_products(products, adjoint, value, lambda i: (adjoint(i),))
 
-    terminal_fields, merged = _merge_terminals(
+    terminal_fields, merged = merge_terminals(
         order, consumers, rows, edges, factor_values, value,
         targets if second else lambda i: (adjoint(i), None), tangent if second else None, terminal_capacity,
         input_adjoint=input_adjoint,
@@ -3673,7 +3341,7 @@ def _reverse_derivative_tree(nodes, roots, rows, edges, factors, pairs=None, *, 
     code = ["    if (!__any_sync(0xffffffffu, valid && (active || need_attrs))) return;",
             f"    const auto attributes = sparse_attributes(attrs, {direction}, sw, need_attrs, node, active, valid);",
             *factor_code, *declarations]
-    return code + _emit_reverse_tree(
+    return code + emit_reverse_tree(
         events, consumers, rows, edges, prepare, finish, merged, emit_row, emit_roots, transpose)
 
 
@@ -3685,7 +3353,7 @@ _ROOT_WEIGHT_GRADIENT = (
 )
 
 
-def _open_root_adjoint(code, limit, weight, factor, *, second, terminal=False):
+def open_root_adjoint(code, limit, weight, factor, *, second, terminal=False):
     fields = "product = 0" if terminal and not second else "product = 0, derivative = 0"
     code.extend((
         "    {",
@@ -3714,19 +3382,19 @@ def _open_root_adjoint(code, limit, weight, factor, *, second, terminal=False):
     return "effective_weight" if factor else "mix.x", None, "mix.x"
 
 
-def _close_root_adjoint(code, factor, base, input_adjoint, *, second):
+def close_root_adjoint(code, factor, base, input_adjoint, *, second):
     if factor:
-        code.extend(_factor_second_adjoints(factor, input_adjoint) if second else _factor_gradients(factor, base))
+        code.extend(factor_second_adjoints(factor, input_adjoint) if second else factor_gradients(factor, base))
     code.extend(("        }", *_ROOT_WEIGHT_GRADIENT[second], "    }"))
 
 
-def _reverse_roots(roots, value, factors, *, tangent=None, input_adjoint=_input_adjoint):
+def reverse_roots(roots, value, factors, *, tangent=None, input_adjoint=input_adjoint):
     """Emit root adjoints and weight gradients for either reverse pass."""
     second = tangent is not None
     code = []
     for slot, weight, limit, out, size in roots:
         factor = factors.get(weight)
-        original, perturbed, base = _open_root_adjoint(code, limit, weight, factor, second=second)
+        original, perturbed, base = open_root_adjoint(code, limit, weight, factor, second=second)
         adjoint = perturbed or original
         for i in range(size):
             k, target = slot - i if slot < 0 else slot + i, out + i
@@ -3745,11 +3413,11 @@ def _reverse_roots(roots, value, factors, *, tangent=None, input_adjoint=_input_
                 if k >= 0:
                     code.append(f"                ar{k} = fma(g, {original}, ar{k});")
             code.append("            }")
-        _close_root_adjoint(code, factor, base, input_adjoint, second=second)
+        close_root_adjoint(code, factor, base, input_adjoint, second=second)
     return code
 
 
-def _terminal_families(order, consumers, *, right_first=False):
+def terminal_families(order, consumers, *, right_first=False):
     parents = {lhs for _, lhs, _, _, _ in order}
     families = defaultdict(list)
     sides = (True, False) if right_first else (False, True)
@@ -3763,12 +3431,12 @@ def _terminal_families(order, consumers, *, right_first=False):
     return families
 
 
-def _rank_terminal_families(families, rows, edges, coupling_cost, operand_cost, *, orient=True):
+def rank_terminal_families(families, rows, edges, coupling_cost, operand_cost, *, orient=True):
     proposals = []
     for key, leaves in families.items():
         if len(leaves) < 2:
             continue
-        terms, columns = _terminal_rows(key, rows, edges, orient=orient)
+        terms, columns = terminal_rows(key, rows, edges, orient=orient)
         work = coupling_cost(terms)
         saving = (len(leaves) - 1) * work - operand_cost * len(leaves) * len(columns)
         if saving > 0:
@@ -3776,7 +3444,7 @@ def _rank_terminal_families(families, rows, edges, coupling_cost, operand_cost, 
     return sorted(proposals, key=lambda item: -item[0])
 
 
-def _terminal_rows(key, rows, edges, *, orient=True):
+def terminal_rows(key, rows, edges, *, orient=True):
     flipped, _, size, row, _, _ = key
     terms = cg_rows(rows, edges, row, size)
     if flipped and orient:
@@ -3785,7 +3453,7 @@ def _terminal_rows(key, rows, edges, *, orient=True):
     return terms, sorted({edge[moving_side] for row in terms for edge in row})
 
 
-def _reserve_terminal_registers(active, leaves, words, capacity):
+def reserve_terminal_registers(active, leaves, words, capacity):
     lifetime = range(leaves[0][-1], leaves[-1][-1] + 1)
     if any(active[i] + words > capacity for i in lifetime):
         return False
@@ -3794,7 +3462,7 @@ def _reserve_terminal_registers(active, leaves, words, capacity):
     return True
 
 
-def _first_terminal_plans(families, rows, edges, updates, count):
+def first_terminal_plans(families, rows, edges, updates, count):
     for flipped in (True, False):
         occupied = [0] * count
         eligible = [(key, [leaf for leaf in leaves if leaf[0] not in updates and (not flipped or leaf[1] >= 0)])
@@ -3803,31 +3471,31 @@ def _first_terminal_plans(families, rows, edges, updates, count):
         for family, (key, leaves) in enumerate(eligible):
             if len(leaves) < 2:
                 continue
-            terms, columns = _terminal_rows(key, rows, edges)
+            terms, columns = terminal_rows(key, rows, edges)
             if (len(leaves) - 1) * 4 * sum(map(len, terms)) <= 3 * len(leaves) * len(columns):
                 continue
-            if not flipped and not _reserve_terminal_registers(occupied, leaves, 2 * len(columns), 32):
+            if not flipped and not reserve_terminal_registers(occupied, leaves, 2 * len(columns), 32):
                 continue
             yield family, key, leaves, terms, columns
 
 
-def _second_terminal_plans(families, rows, edges, updates, count, capacity):
-    proposals = _rank_terminal_families(families, rows, edges, lambda terms: 10 * sum(map(len, terms)), 5)
+def second_terminal_plans(families, rows, edges, updates, count, capacity):
+    proposals = rank_terminal_families(families, rows, edges, lambda terms: 10 * sum(map(len, terms)), 5)
     occupied = [0] * count
     for family, (_, key, leaves, terms, columns, _) in enumerate(proposals):
         if any(index in updates for index, *_ in leaves):
             continue
-        if _reserve_terminal_registers(occupied, leaves, 4 * len(columns), capacity):
+        if reserve_terminal_registers(occupied, leaves, 4 * len(columns), capacity):
             yield family, key, leaves, terms, columns
 
 
-def _merge_terminals(order, consumers, rows, edges, factors, value, targets, tangent, terminal_capacity, *, input_adjoint):
+def merge_terminals(order, consumers, rows, edges, factors, value, targets, tangent, terminal_capacity, *, input_adjoint):
     """Share the fixed operand's adjoint over all roots in a terminal family."""
     second = tangent is not None
     declarations, updates = [], {}
-    families = _terminal_families(order, consumers)
-    plans = (_second_terminal_plans(families, rows, edges, updates, len(order), terminal_capacity) if second
-             else _first_terminal_plans(families, rows, edges, updates, len(order)))
+    families = terminal_families(order, consumers)
+    plans = (second_terminal_plans(families, rows, edges, updates, len(order), terminal_capacity) if second
+             else first_terminal_plans(families, rows, edges, updates, len(order)))
 
     def component(base, offset):
         return base - offset if base < 0 else base + offset
@@ -3855,7 +3523,7 @@ def _merge_terminals(order, consumers, rows, edges, factors, value, targets, tan
                     if second:
                         lines.append(f"    {seed_dx} = fma({g}, {tangent(fixed)}, {seed_dx});")
             factor = factors.get(weight)
-            w, dw, base = _open_root_adjoint(lines, limit, weight, factor, second=second, terminal=True)
+            w, dw, base = open_root_adjoint(lines, limit, weight, factor, second=second, terminal=True)
 
             for col, (seed, seed_dx, total, total_dx) in work.items():
                 moving = component(operand, col)
@@ -3887,7 +3555,7 @@ def _merge_terminals(order, consumers, rows, edges, factors, value, targets, tan
                     lines.append(f"            {grad} = fma({g}, {total_gradient}, {grad});")
                     if grad_dx:
                         lines.append(f"            {grad_dx} = fma({g}, {total}, {grad_dx});")
-            _close_root_adjoint(lines, factor, base, input_adjoint, second=second)
+            close_root_adjoint(lines, factor, base, input_adjoint, second=second)
             updates[index] = lines
     return declarations, updates
 
@@ -3895,7 +3563,7 @@ def _merge_terminals(order, consumers, rows, edges, factors, value, targets, tan
 FIRST_PAIR_ADJOINT_SLOTS = 8
 
 
-def _pair_adjoint_code(pairs, uses, last_update, *, second, input_adjoint, packed_input=False):
+def pair_adjoint_code(pairs, uses, last_update, *, second, input_adjoint, packed_input=False):
     slots = {}
     if not second:
         for start in sorted(uses, key=lambda i: (uses[i][0][0] - uses[i][-1][0], i)):
@@ -3918,7 +3586,7 @@ def _pair_adjoint_code(pairs, uses, last_update, *, second, input_adjoint, packe
     for start, reads in uses.items():
         pair = pairs[start]
         begin, end = prepare[reads[0][1]], finish[last_update[start]]
-        output_rows = tuple(enumerate(_pair_edges(pair), start))
+        output_rows = tuple(enumerate(pair_edges(pair), start))
         seeds = {}
         for out, edges in output_rows:
             paired.add(out)
@@ -3935,20 +3603,20 @@ def _pair_adjoint_code(pairs, uses, last_update, *, second, input_adjoint, packe
                 if out not in slots:
                     declared.append(f"    Element {name};")
                 begin.extend((f"    pair_p{out} = 0;", f"    {name} = 0;"))
-            begin.extend(_factored_row(f"pair_p{out}", edges, ~pair.left, pair.right, lambda j: feature(~j),
+            begin.extend(factored_row(f"pair_p{out}", edges, ~pair.left, pair.right, lambda j: feature(~j),
                                        direction=direction, factor_operands=second))
         products = product_seeds(output_rows, pair.left, pair.right)
         if second:
-            end.extend(_transpose_adjoint_products(
+            end.extend(transpose_adjoint_products(
                 products, lambda i: f"pair_a{i}", feature, lambda i: (input_adjoint(i), None),
                 direction_seed=lambda i: f"pair_ar{i}", direction=lambda i: f"direction[{i}]",
             ))
         else:
-            end.extend(_transpose_adjoint_products(products, seeds.__getitem__, feature, lambda i: (input_adjoint(i),)))
+            end.extend(transpose_adjoint_products(products, seeds.__getitem__, feature, lambda i: (input_adjoint(i),)))
     return declared, prepare, finish, paired, slots
 
 
-def _factor_gradients(factor, weight):
+def factor_gradients(factor, weight):
     value, derivatives = factor
     code = [f"            feature_sum[{i}] = fma({weight} * product, {derivative}, feature_sum[{i}]);"
             for i, derivative in derivatives]
@@ -3956,7 +3624,7 @@ def _factor_gradients(factor, weight):
     return code
 
 
-def _factor_second_adjoints(factor, input_adjoint):
+def factor_second_adjoints(factor, input_adjoint):
     value, direction, adjoints = factor
     code = []
     if adjoints:

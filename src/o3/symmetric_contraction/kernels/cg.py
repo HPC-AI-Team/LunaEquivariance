@@ -15,7 +15,7 @@ from ..couplings import (
     select_bases, select_reassociated_pair_basis,
 )
 from .cg_emit import (
-    ENTER, ROOT, _symmetric_edges, coefficients_by_magnitude, depth_first_lifetimes,
+    ENTER, ROOT, symmetric_edges, coefficients_by_magnitude, depth_first_lifetimes,
     device_jet_products, factor_common_operand, product_adjoint, product_seeds, projection_constant_bytes,
     weight_projection_kernel,
 )
@@ -45,7 +45,7 @@ class _CGLayout:
     pair_bytes_per_atom: int
 
 
-def _plan_contraction(meta, order, preparation):
+def plan_contraction(meta, order, preparation):
     dag = meta["cg_dag"]
     nodes = dag["nodes"]
     if any(node["kind"] != "input" and nodes[node["right_id"]]["kind"] != "input" for node in nodes):
@@ -53,13 +53,12 @@ def _plan_contraction(meta, order, preparation):
     limits = cg_path_limits(meta)
     graph, factors = preparation.factored
     recoupled = preparation.recouple(limits)
-    if order == 3 and meta["use_reduced_cg"]:
-        local = ((graph, factors, limits, None, ()) if recoupled is not None
-                 else retain_reassociated_pairs(meta, preparation, limits))
-        if local is not None:
-            layout = emit_cg_layout(meta, *local, order=order, require_register_windows=True)
-            if layout is not None:
-                return layout
+    if order == 3:
+        from .triple_backward import plan_register_windows
+
+        layout = plan_register_windows(meta, preparation, graph, factors, limits, recoupled)
+        if layout is not None:
+            return layout
     terminal_degree = max((root["degree"] for root in dag["roots"]), default=0)
     widths = (*meta["input_channels"], *meta["output_channels"])
     register_words = min(255, meta.get("regs_per_multiprocessor", 65536) // 256)
@@ -201,33 +200,27 @@ def _plan_contraction(meta, order, preparation):
     return emit_cg_layout(meta, graph, factors, limits, None, (), order=order)
 
 
-def make_cg_source(meta, order, preparation, *, select_segmented=None):
-    """Select a segmented layout or finish planning the same CG traversal."""
+def make_cg_source(meta, order, preparation, *, select_source=None):
+    """Build the shared CG traversal and offer its layout to the stage selector."""
     layout = None
     tried_cg = False
-    if select_segmented is not None:
+    if select_source is not None:
         has_dag = "cg_dag" in meta
         work = (1 << (order - 1)) * meta["num_paths"] * meta["input_dim"] if has_dag else 0
         tried_cg = has_dag and meta.get("use_reduced_cg") and not 8192 < work <= REVERSE_STATIC_WORK_LIMIT
         if tried_cg:
-            layout = _plan_contraction(meta, order, preparation)
+            layout = plan_contraction(meta, order, preparation)
         preferred = layout is not None and (
             work > REVERSE_STATIC_WORK_LIMIT or layout.static_scope or layout.register_waves
         )
-        cache = meta.get("l2_cache_bytes", 0)
-        if order == 2 and has_dag and not preferred and cache and work >= 1 << 18:
-            staged = _plan_contraction(dict(meta, b2_staged_fill=True), order, preparation)
-            # The live pair values and adjoints share cache during the prefix walk.
-            if staged is not None and 0 < 2 * staged.pair_bytes_per_atom <= cache:
-                return staged.source
-        source = select_segmented(layout if preferred else None)
+        source = select_source(layout if preferred else None)
         if source is not None:
             return source
 
     if "cg_dag" not in meta:
         meta = dict(meta, cg_dag=preparation.graph)
     if not tried_cg:
-        layout = _plan_contraction(meta, order, preparation)
+        layout = plan_contraction(meta, order, preparation)
     if layout is None:
         graph, factors = preparation.factored
         args = meta, graph, factors, cg_path_limits(meta), None, ()
@@ -2763,7 +2756,7 @@ def emit_register_walk(tables, pair_events, group_pairs, pairs, limits, leaf_mem
         start = row if row >= 0 else ~row
         result = cg_rows(rows, edges, start, size)
         if channel_windows and left < 0 and ~left == right:
-            result = [list(_symmetric_edges(terms)) for terms in result]
+            result = [list(symmetric_edges(terms)) for terms in result]
         if private_input_adjoint and element_size == 4:
             from ctypes import c_float
             result = [[(a, b, f"Element({c_float(float(c[8:-1])).value:.9g})") for a, b, c in row]
@@ -3474,7 +3467,7 @@ def pack_owner_columns(spans, tiles, *, reserved=0):
     return offsets, tuple(accumulate(ends, initial=0))
 
 
-def _cohort_residency_source(order, attribute_bytes, *, trim_attributes, shared_private_attrs,
+def cohort_residency_source(order, attribute_bytes, *, trim_attributes, shared_private_attrs,
                              narrow_bands, window_residency):
     """Render the host occupancy queries and the corresponding launch workspace."""
     resident_shape = "[COHORT_COUNT ? COHORT_COUNT : 1]"
@@ -3513,7 +3506,7 @@ def _cohort_residency_source(order, attribute_bytes, *, trim_attributes, shared_
     )
 
 
-def _pair_launch_ranges(groups, layout, *, transpose=False):
+def pair_launch_ranges(groups, layout, *, transpose=False):
     raw, prefixes = [], []
     first = static_groups = 0
     for (stage, *geometry), members in groupby(groups, key=layout):
@@ -3570,7 +3563,7 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
     if global_workspace:
         shared_limit = (1 << 31) - 1
     shared_prefixes = any(p.left >= meta["input_dim"] for p in right_pairs)
-    fill_staged_grid = order == 2 and shared_prefixes and meta.get("b2_staged_fill", False)
+    fill_staged_grid = shared_prefixes and meta.get("fill_staged_grid", False)
     plan = depth_first_plan(meta, limits, graph, factors, projection, 1024 if shared_prefixes else 384,
                             reverse=bool(order))
     if plan is None:
@@ -4304,8 +4297,8 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
         compact = pack_widths[item[0]] if compact_pack else 0
         return stage, width, support, 0 if compact == support * 32 else compact
 
-    static_groups, raw_buckets, prefix_buckets = _pair_launch_ranges(by_operands.items(), pack_layout)
-    _, raw_transpose, prefix_transpose = _pair_launch_ranges(by_operands.items(), transpose_layout, transpose=True)
+    static_groups, raw_buckets, prefix_buckets = pair_launch_ranges(by_operands.items(), pack_layout)
+    _, raw_transpose, prefix_transpose = pair_launch_ranges(by_operands.items(), transpose_layout, transpose=True)
     for operands in by_operands:
         if operands[0] not in source_pairs:
             continue
@@ -4830,6 +4823,7 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
             terminal = ", ".join("true" if i in terminal_inputs else "false" for i in range(len(input_layout)))
             local_layouts += f"    constexpr bool terminal_input[] = {{{terminal}}};\n"
             store_input_component += "            if (!terminal_input[i]) continue;\n"
+    min_blocks = 0
     if private_planes:
         compact_reverse = use_spine_budget and scope_work <= PROJECTED_VALUE_GROUP_WORK
         private_attr_planes = 0 if shared_private_attrs else attributes
@@ -4904,14 +4898,14 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
                 if warp_owners == 2 and window_partition:
                     cuts = (0, window_partition[0][1][1], len(calls))
                 else:
-                    costs = {int(m[2]): m[3].count("\n") for m in cg_emit._REGISTER_GROUP.finditer(register_walk)}
+                    costs = {int(m[2]): m[3].count("\n") for m in cg_emit.REGISTER_GROUP.finditer(register_walk)}
                     group_order = input_group_order if warp_owners > 2 and input_group_order else range(len(calls))
                     cuts = balanced_cuts([costs.get(i, 0) for i in group_order], warp_owners)[-warp_owners - 1:]
                 contract_walk = cg_emit.paired_owner_walk(calls, cuts)
             else:
                 alignment_work = ()
                 if window_partition and threads > channel_tile:
-                    costs = {int(m[2]): m[3].count("\n") for m in cg_emit._REGISTER_GROUP.finditer(register_walk)}
+                    costs = {int(m[2]): m[3].count("\n") for m in cg_emit.REGISTER_GROUP.finditer(register_walk)}
                     alignment_work = tuple(costs[group] for group in input_group_order)
                 contract_walk = cg_emit.window_calls(
                     calls, input_lifetimes, window_partition, work=alignment_work,
@@ -5161,7 +5155,7 @@ __device__ __forceinline__ PackedJet load_packed(const PackedJet* ptr) {
                              else "!PRIVATE_OUTPUT_SEEDS || params.da || params.dra",
         attribute_plane="0, nullptr" if shared_private_attrs else "dg.offset + WRITE_OUTPUT * OUTPUT_COMPONENTS * THREADS, local",
         attribute_base="nullptr" if shared_private_attrs and order == 3 else "local",
-        **_cohort_residency_source(
+        **cohort_residency_source(
             order, attribute_bytes, trim_attributes=trim_attributes, shared_private_attrs=shared_private_attrs,
             narrow_bands=narrow_bands, window_residency=window_partition and not (paired_windows or paired_bands),
         ),
@@ -5371,33 +5365,34 @@ __device__ __forceinline__ PackedJet load_packed(const PackedJet* ptr) {
             source, shared_adjoint_slots, meta["input_dim"], adjoint_base,
         )
     staged_primals = False
-    if (stream_second and shared_private_attrs and constants["COMPLETE_INPUT"]
-            and not compact_scope and scope_work > PROJECTED_VALUE_GROUP_WORK):
-        # Retain the register-limited residency even with attribute gradients.
-        available = min(shared_limit, shared_memory_budget(meta, max(1, min_blocks)))
-        slots = min(meta["input_dim"] // 3, (available - constants["SHARED_BYTES"]) // (2 * threads * element_size))
-        if slots > 0:
-            source, staged_primals = cg_emit.stage_private_primals(source, meta["input_dim"], slots)
+    if stream_second:
+        from .double_backward import stage_private_primals
+
+        source, staged_primals = stage_private_primals(
+            source, meta, constants, shared_private_attrs=shared_private_attrs, compact_scope=compact_scope,
+            scope_work=scope_work, shared_limit=shared_limit, threads=threads, min_blocks=min_blocks,
+        )
     cache_slices = group_weight_mix and not whole_bands
     if ((cache_slices or (input_lifetimes and shared_adjoint_slots))
             and full_channel_tiles and meta.get("l2_cache_bytes", 0)):
         source = cg_emit.order_projected_windows(source, meta["l2_cache_bytes"])
     if input_lifetimes:
         source = cg_emit.write_retired_input_adjoints(source, input_layout, raw_widths, channel_tile)
-    if (order == 1 and element_size == 4 and sparse_channels and private_planes and not compact_scope
-            and not split_register_work and not max_repeats and constants["COMPLETE_INPUT"]
-            and not constants["STREAM_GRADIENTS"] and channel_tile == threads == 32
-            and constants["SHARED_BYTES"] == 0
-            and 2 * meta["input_dim"] * threads * element_size <= shared_memory_budget(meta, 2)):
-        source = cg_emit.stage_short_adjoint_writeback(
-            source, contract_bounds, max(1, min_blocks), input_layout, raw_widths
+    if order == 1:
+        from .backward import stage_short_adjoint_writeback
+
+        source = stage_short_adjoint_writeback(
+            source, meta, constants, contract_bounds, max(1, min_blocks), input_layout, raw_widths,
+            threads=threads, channel_tile=channel_tile, sparse_channels=sparse_channels,
+            private_scope=bool(private_planes) and not (compact_scope or split_register_work or max_repeats),
         )
     if staged_adjoints and constants["STREAM_GRADIENTS"] and not terminal_inputs:
+        from .triple_backward import stage_streamed_adjoint_writeback
+
         staged_blocks = 0
         if inline_projection:
             staged_blocks = max(1, min(registers_per_sm // (192 * threads), smem_per_sm // staged_adjoint_bytes))
-        source = cg_emit.stage_streamed_adjoint_writeback(
-            source, input_layout, raw_widths, contract_bounds, staged_blocks)
+        source = stage_streamed_adjoint_writeback(source, input_layout, raw_widths, contract_bounds, staged_blocks)
     if paired_windows or paired_bands:
         source = cg_emit.pair_warp_owners(
             source, input_layout, raw_widths, packed_atoms=paired_bands, owners=warp_owners,

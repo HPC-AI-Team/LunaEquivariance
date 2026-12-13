@@ -758,25 +758,25 @@ class Recoupled(NamedTuple):
 
 
 @lru_cache(None)
-def _cg(out, left, right):
+def cg_coefficients(out, left, right):
     values = o3.wigner_3j(out, left, right, dtype=torch.float64, device="cpu")
     return values.numpy() * sqrt(2 * out + 1)
 
 
-def _row_offsets(block):
+def row_offsets(block):
     return zip(block["output_offsets"][:-1], block["output_offsets"][1:], strict=True)
 
 
-def _dense_block(block):
+def dense_block(block):
     values = np.zeros(block["shape"])
-    for row, (begin, end) in enumerate(_row_offsets(block)):
+    for row, (begin, end) in enumerate(row_offsets(block)):
         values[row, block["left_components"][begin:end], block["right_components"][begin:end]] = \
             block["coefficients"][begin:end]
     return values
 
 
-def _terminal_projection(a, b, c, out, first, last, repeated):
-    old = np.einsum("ork,rij->oijk", _dense_block(last), _dense_block(first), optimize=True)
+def terminal_projection(a, b, c, out, first, last, repeated):
+    old = np.einsum("ork,rij->oijk", dense_block(last), dense_block(first), optimize=True)
     if repeated:
         old = 0.5 * (old + old.swapaxes(-1, -2))
     reconstructed = np.zeros_like(old)
@@ -784,7 +784,7 @@ def _terminal_projection(a, b, c, out, first, last, repeated):
     for q in range(max(abs(b - c), abs(a - out)), min(b + c, a + out) + 1):
         if repeated and q % 2:
             continue
-        new = np.einsum("ois,sjk->oijk", _cg(out, a, q), _cg(q, b, c), optimize=True)
+        new = np.einsum("ois,sjk->oijk", cg_coefficients(out, a, q), cg_coefficients(q, b, c), optimize=True)
         coefficient = float(np.vdot(old, new) / np.vdot(new, new))
         if abs(coefficient) > 1e-7:
             result.append((q, coefficient))
@@ -793,8 +793,8 @@ def _terminal_projection(a, b, c, out, first, last, repeated):
     return result if error < 5e-7 else ()
 
 
-def _block(out, left, right):
-    values = _cg(out, left, right)
+def coupling_block(out, left, right):
+    values = cg_coefficients(out, left, right)
     rows, lhs, rhs = np.nonzero(np.abs(values) > 1e-12)
     counts = np.bincount(rows, minlength=values.shape[0])
     offsets = np.concatenate(([0], np.cumsum(counts)))
@@ -817,7 +817,7 @@ def reuse_primitive_prefixes(graph, limits, channel_tile, coefficient_dtype="flo
 
     @lru_cache(None)
     def dense(block):
-        return _dense_block(blocks[block])
+        return dense_block(blocks[block])
 
     @lru_cache(None)
     def rotate(first, last, order, widths):
@@ -830,7 +830,7 @@ def reuse_primitive_prefixes(graph, limits, channel_tile, coefficient_dtype="flo
         a, b, c = (widths[i] // 2 for i in order)
         lower, upper = max(abs(a - b), abs(out - c)), min(a + b, out + c)
         for mid in range(lower, upper + 1):
-            values = np.einsum("omk,mij->oijk", _cg(out, mid, c), _cg(mid, a, b), optimize=True)
+            values = np.einsum("omk,mij->oijk", cg_coefficients(out, mid, c), cg_coefficients(mid, a, b), optimize=True)
             divisor = np.vdot(values, values)
             if divisor:
                 scale = float(np.vdot(values, tensor) / divisor)
@@ -842,8 +842,8 @@ def reuse_primitive_prefixes(graph, limits, channel_tile, coefficient_dtype="flo
     def prefix(left, right, mid):
         width = 2 * mid + 1
         key = left, right, width
-        block = _block(mid, nodes[left]["irrep_dim"] // 2, nodes[right]["irrep_dim"] // 2)
-        values = _dense_block(block)
+        block = coupling_block(mid, nodes[left]["irrep_dim"] // 2, nodes[right]["irrep_dim"] // 2)
+        values = dense_block(block)
         for index in prefixes[key]:
             existing = dense(nodes[index]["cg_id"])
             if (np.array_equal(existing, values) or tolerance > exact_tolerance
@@ -889,7 +889,7 @@ def reuse_primitive_prefixes(graph, limits, channel_tile, coefficient_dtype="flo
                 continue
             if result := rotate(left["cg_id"], node["cg_id"], order, widths):
                 mid, scale = result
-                block = _block(node["irrep_dim"] // 2, mid, nodes[c]["irrep_dim"] // 2)
+                block = coupling_block(node["irrep_dim"] // 2, mid, nodes[c]["irrep_dim"] // 2)
                 options.append((prefix(a, b, mid), c, scale, block))
         if options:
             candidates.append((-work(node["left_id"]) * limit, position, limit, options))
@@ -939,12 +939,12 @@ def recouple_terminals(graph, factors, limits, input_components, *, minimum_degr
 
     @lru_cache(None)
     def projection(a, b, c, mid, out, first, last, repeated):
-        return _terminal_projection(a, b, c, out, blocks[first], blocks[last], repeated)
+        return terminal_projection(a, b, c, out, blocks[first], blocks[last], repeated)
 
     @lru_cache(None)
     def new_block(out, left, right):
         index = len(blocks)
-        blocks.append(_block(out, left, right))
+        blocks.append(coupling_block(out, left, right))
         return index
 
     pair_nodes, pair_widths, pair_blocks = {}, defaultdict(int), {}
@@ -1200,12 +1200,12 @@ def prepare_basis_selection(plan, original, factors, limits, input_components, *
                         all_uses[index] += share
 
     def choose(matrix, target, costs, rank, cost_power, cost_cap, prune_roundoff):
-        return _choose(matrix, target, costs, rank, cost_power, cost_cap, prune_roundoff,
+        return choose_basis(matrix, target, costs, rank, cost_power, cost_cap, prune_roundoff,
                        reconstruction_tolerance=reconstruction_tolerance)
 
     @lru_cache(None)
     def raw_resources(index):
-        from .kernels.cg_emit import _factored_row, raw_product_resources
+        from .kernels.cg_emit import factored_row, raw_product_resources
 
         node = nodes[index]
         if node["kind"] == "input":
@@ -1224,7 +1224,7 @@ def prepare_basis_selection(plan, original, factors, limits, input_components, *
         if raw_pair:
             linear, products = raw_product_resources(left, right, *block["shape"][1:], rows)
             return {("node", index): linear, **{("product", key): cost for key, cost in products.items()}}
-        lines = (line for terms in rows for line in _factored_row("out", terms, 0, 0, str, str, factor_operands=True))
+        lines = (line for terms in rows for line in factored_row("out", terms, 0, 0, str, str, factor_operands=True))
         return {("node", index): sum(line.count("fma(") + line.count(" * ") + line.count(" + ") for line in lines)}
 
     @lru_cache(None)
@@ -1266,7 +1266,7 @@ def prepare_basis_selection(plan, original, factors, limits, input_components, *
         for key, sources, available, matrix, target in groups:
             opts = [option(initial[key])]
             if matrix is not None:
-                for indices, coefficients in _basis_options(matrix, target, len(sources), reconstruction_tolerance):
+                for indices, coefficients in basis_options(matrix, target, len(sources), reconstruction_tolerance):
                     rows = []
                     for index, row in zip(indices, coefficients, strict=True):
                         members = tuple((basis, float(c)) for basis, c in zip(sources, row, strict=True) if c)
@@ -1363,7 +1363,7 @@ def prepare_basis_selection(plan, original, factors, limits, input_components, *
     return select, evaluate.cache_clear
 
 
-def _basis_options(matrix, target, rank, reconstruction_tolerance):
+def basis_options(matrix, target, rank, reconstruction_tolerance):
     """Enumerate a bounded small polynomial space using the same held-out rank checks."""
     boundary = matrix.shape[0] // 2
     train, test = matrix[:boundary], matrix[boundary:]
@@ -1377,7 +1377,7 @@ def _basis_options(matrix, target, rank, reconstruction_tolerance):
             yield indices, coefficients
 
 
-def _choose(matrix, target, costs, rank, cost_power, cost_cap, prune_roundoff, *, reconstruction_tolerance=3e-7):
+def choose_basis(matrix, target, costs, rank, cost_power, cost_cap, prune_roundoff, *, reconstruction_tolerance=3e-7):
     boundary = matrix.shape[0] // 2
     train, test = matrix[:boundary], matrix[boundary:]
     norms = np.linalg.norm(train, axis=0)
@@ -1493,7 +1493,7 @@ def cache_first_couplings(graph, pairs, input_components, channels, *, add_missi
     next_offset = max((p.offset + p.block["shape"][0] for p in pairs), default=0)
     data = {}
     for k, pair in enumerate(pairs):
-        value = _dense_block(pair.block)
+        value = dense_block(pair.block)
         if pair.left == pair.right:
             value = 0.5 * (value + value.swapaxes(1, 2))
         data.setdefault((pair.left, pair.right, value.shape), []).append((k, value))
@@ -1522,7 +1522,7 @@ def cache_first_couplings(graph, pairs, input_components, channels, *, add_missi
             continue
         width = min(component_channels[left], component_channels[right])
         block = blocks[node["cg_id"]]
-        value = _dense_block(block)
+        value = dense_block(block)
         if left == right:
             value = 0.5 * (value + value.swapaxes(1, 2))
         canonical = value if left <= right else value.swapaxes(1, 2)
@@ -1767,10 +1767,10 @@ def balanced_associations(plan, original, scalar_factors, limits, input_componen
 
     @lru_cache(None)
     def coupling(out, left, right):
-        candidate = _block(out, left, right)
-        dense = _dense_block(candidate)
+        candidate = coupling_block(out, left, right)
+        dense = dense_block(candidate)
         for i in by_shape[candidate["shape"]]:
-            if np.linalg.norm(_dense_block(blocks[i]) - dense) <= 1e-7 * np.linalg.norm(dense):
+            if np.linalg.norm(dense_block(blocks[i]) - dense) <= 1e-7 * np.linalg.norm(dense):
                 return i
         index = len(blocks)
         blocks.append(candidate)

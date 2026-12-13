@@ -6,8 +6,7 @@ from itertools import accumulate
 from string import Template
 
 from .cg_emit import (
-    ATTRIBUTE_SPAN, SCAN_ATTRIBUTE_SPAN, _factored_row, bind_scope_loads, prefix_keys,
-    preload_forward_attributes, specialize_forward_mix,
+    ATTRIBUTE_SPAN, SCAN_ATTRIBUTE_SPAN, factored_row, bind_scope_loads, prefix_keys,
 )
 from .segmented import (
     INIT, NAMESPACE, TERMS_PER_SLICE, WEIGHT_MIX, balanced_cuts, contraction_initializer,
@@ -163,7 +162,7 @@ def make_forward_source(meta, dtype="float32", *, preparation=None):
                                                    pipeline_weights=True)
                 if isinstance(trial_wide, str) and trial_wide != control_wide:
                     trial = assemble(trial_wide, True)
-                    if trial and _improves(control, trial):
+                    if trial and improves_forward_layout(control, trial):
                         control = trial
             registers = meta.get("regs_per_multiprocessor", 64 * 1024)
             control = specialize_forward_mix(control, register_file=registers, uniform=full_width)
@@ -190,7 +189,7 @@ def make_forward_source(meta, dtype="float32", *, preparation=None):
             if compact is not None:
                 direct_cost = forward_cost(compact)
                 cached_cost = forward_cost(cached, element_size=element_size) if direct_input else None
-                if not _prefer_cached_forward(direct_cost, cached_cost, words, compact_threads):
+                if not prefer_cached_forward(direct_cost, cached_cost, words, compact_threads):
                     return compact
                 cached = coalesce_projected_prepare(cached, meta, direct_input=True)
                 if cached is None:
@@ -210,6 +209,225 @@ def make_forward_source(meta, dtype="float32", *, preparation=None):
     from .cg import make_cg_source
 
     return make_cg_source(meta, 0, preparation)
+
+
+def specialize_forward_mix(source, *, register_file, uniform):
+    """Reuse the sparse CG groups for a bounded, dense attribute specialization."""
+    single = isinstance(source, str)
+    if single and "project_weights<<<" in source and "namespace forward_full_grid {" not in source:
+        return source
+
+    resident_warps = register_file // (32 * 128)
+    bound = f"__launch_bounds__(THREADS, {resident_warps + 1})"
+    units = []
+    for unit in (source,) if single else source:
+        work = re.search(r"constexpr int WORK_SLICES = (\d+);", unit)
+        windows = int(work[1]) if work else 0
+        threads = re.search(r"constexpr int THREADS = (\d+);", unit)
+        warps, tail = divmod(int(threads[1]), 32) if threads else (0, 0)
+        full_warp = not tail and "constexpr int CHANNEL_TILE = 32;" in unit
+        projected = "project_weights<<<" in unit
+        roomy = ("namespace forward_full_grid {" in unit and full_warp and warps == 1
+                 and bound in unit and 0 < windows <= 16)
+        if roomy:
+            mixed = specialize_forward_unit(unit)
+            # One fewer resident warp crosses the 128-register allocation boundary.
+            unit = mixed.replace(bound, f"__launch_bounds__(THREADS, {resident_warps})", 1) if mixed != unit else unit
+        elif uniform and full_warp and warps and windows > resident_warps and (single or projected):
+            bounds = re.search(r"__launch_bounds__\(THREADS, (\d+)\)", unit)
+            cuts = re.search(r"constexpr int MAX_SLICES = (\d+);", unit)
+            # The row stays live across a window and needs both short cuts and register headroom.
+            if bounds and cuts and windows <= int(cuts[1]) and int(bounds[1]) * warps <= resident_warps:
+                unit = preload_forward_attributes(unit, shared_mix=True, defer_single_scale=not projected)
+        elif 3 <= windows <= 4 and projected:
+            unit = preload_forward_attributes(unit)
+        elif uniform and full_warp and projected and "namespace forward_full_grid {" in unit:
+            unit = preload_forward_attributes(unit, shared_mix=True)
+        units.append(unit)
+    return units[0] if single else tuple(units)
+
+
+def specialize_forward_calls(unit, dense_selector, groups=None):
+    def call(match):
+        label, code, name = match.groups()
+        if groups is not None and name not in groups:
+            return match[0]
+        dense = code.replace(name + "(", name + "<true>(", 1)
+        sparse = code.replace(name + "(", name + "<false>(", 1)
+        return f"{label} if ({dense_selector}) {dense} else {sparse} break;"
+
+    return re.sub(r"(case \d+:) ((?:accumulator = )?(group_\d+)\([^\n]*?\);) break;", call, unit)
+
+
+def preload_forward_attributes(unit, *, defer_single_scale=False, shared_mix=False, pipeline_weights=False,
+                               active_groups=False):
+    elements = re.search(r"constexpr int NUM_ELEMENTS = ([234]);", unit)
+    if not elements:
+        return unit
+
+    weight = r"mix_weights\(weights, nullptr, attrs, nullptr, node, ([^,\n]+), active\)\.x"
+    if not pipeline_weights and not re.search(weight, unit):
+        return unit
+    method = "forward_weight" if shared_mix else "forward_weight<DenseAttributes>"
+    template = "" if shared_mix else "template<bool DenseAttributes>\n"
+    unit = re.sub(weight, rf"{method}(weights, \1, state)", unit)
+    signature = (r"(^__device__ __noinline__ \w+ group_\d+\(\s*)"
+                 r"const Element\* weights, const Element\* rw, const Element\* attrs, const Element\* ra,\s*"
+                 r"Element\* sw, bool need_attrs, Index node, int channel, unsigned active, bool valid")
+    unit = re.sub(signature, template + r"\1const Element* weights, int channel, "
+                  r"ForwardAttributes state, bool valid", unit, flags=re.MULTILINE)
+    unit = unit.replace("valid && (active || need_attrs)", "valid && state.first_weight >= 0")
+    unit = unit.replace("valid && active ? weights + Index(__ffs(active) - 1) * WEIGHT_SIZE + channel : nullptr",
+                        "valid && state.first_weight >= 0 ? weights + state.first_weight + channel : nullptr")
+    if active_groups:
+        unit = unit.replace("weights + Index(__ffs(active) - 1) * WEIGHT_SIZE + channel;",
+                            "weights + state.first_weight + channel;")
+    unit = unit.replace("(weights, rw, attrs, ra, sw, sa != nullptr, node, channel, active, valid",
+                        "(weights, channel, state, valid")
+
+    pipelined = pipeline_weights and not shared_mix
+    dense_weight = "weights[Index(e) * WEIGHT_SIZE + path_channel]"
+    first_weight = "weights[attrs.first_weight + path_channel]"
+    helper_template = template
+    leading_argument = load_leading = ""
+    if pipelined:
+        dense_weight = f"Loaded && e == 0 ? leading : {dense_weight}"
+        first_weight = f"(Loaded ? leading : {first_weight})"
+        helper_template = "template<bool DenseAttributes, bool Loaded = false>\n"
+        leading_argument = ", Element leading = Element(0)"
+        load_leading = """__device__ __forceinline__ Element load_forward_leading_weight(const Element* row, int path, bool supported) {
+    Element value = 0;
+    // Keep the issued load ahead of its independent CG work.
+    if (row && supported)
+        asm volatile("ld.global.ca.f32 %0, [%1];" : "=f"(value) : "l"(row + path));
+    return value;
+}
+
+"""
+
+    dense_mix = f"""    if constexpr (DenseAttributes) {{
+        Element value = 0;
+        #pragma unroll
+        for (int e = 0; e < NUM_ELEMENTS; ++e)
+            value = fma(attrs.row[e], {dense_weight}, value);
+        return value;
+    }}
+"""
+    guard = "" if active_groups else "    if (attrs.first_weight < 0) return Element(0);\n"
+    leading = f"    Element value = attrs.first_value * {first_weight};\n"
+    if defer_single_scale and not pipelined:
+        leading = f"""    const Element leading = {first_weight};
+    if (!attrs.remaining) return leading;
+    Element value = attrs.first_value * leading;
+"""
+    sparse_mix = """    unsigned active = attrs.remaining;
+    while (active) {
+        const int element = __ffs(active) - 1;
+        const Index address = Index(element) * WEIGHT_SIZE + path_channel;
+        value = fma(attrs.row[element], weights[address], value);
+        active &= active - 1;
+    }
+"""
+    if shared_mix:
+        dense_mix = ""
+        sparse_mix = """    if (!attrs.remaining) return value;
+    #pragma unroll
+    for (int element = 0; element < NUM_ELEMENTS; ++element) {
+        if (attrs.remaining & (1u << element)) {
+            const Index address = Index(element) * WEIGHT_SIZE + path_channel;
+            value = fma(attrs.row[element], __ldg(weights + address), value);
+        }
+    }
+"""
+    weight_size = int(re.search(r"constexpr int WEIGHT_SIZE = (\d+);", unit)[1])
+    narrow_weight = int(elements[1]) * weight_size < 2**31
+    helper = Template("""struct ForwardAttributes {
+    const Element* row;
+    $index_type first_weight;
+    Element first_value;
+    unsigned remaining;
+};
+
+$loader${signature}__device__ __forceinline__ Element forward_weight(
+    const Element* weights, int path_channel, ForwardAttributes attrs$leading_argument
+) {
+${dense_mix}${guard}${leading}${sparse_mix}    return value;
+}
+
+""").substitute(index_type="int" if narrow_weight else "Index", loader=load_leading,
+                signature=helper_template, leading_argument=leading_argument, dense_mix=dense_mix,
+                guard=guard, leading=leading, sparse_mix=sparse_mix)
+    unit = unit.replace("struct SparseAttributes {", helper + "struct SparseAttributes {", 1)
+    switch = "    if (__any_sync(0xffffffffu, active != 0)) {"
+    assert unit.count(switch) == 1
+    first_index = "first_element" if narrow_weight else "Index(first_element)"
+    classify = f"""    const int first_element = __ffs(active) - 1;
+    const auto* row = attrs + (valid ? node : 0) * NUM_ELEMENTS;
+    const ForwardAttributes state{{
+        row, {first_index} * WEIGHT_SIZE,
+        active ? row[first_element] : Element(0), active & (active - 1)
+    }};
+"""
+    if not shared_mix:
+        classify += "    const bool dense = __all_sync(0xffffffffu, !valid || active == (1u << NUM_ELEMENTS) - 1);\n"
+    unit = unit.replace(switch, classify + switch, 1)
+
+    if defer_single_scale:
+        unit = re.sub(
+            r"store\(sg \+ index, ((?:output_sum|accumulator\.values)\[i\])\);",
+            "const Element scale = active && !state.remaining ? state.first_value : Element(1);\n"
+            r"                store(sg + index, \1 * scale);", unit, count=1)
+    if shared_mix:
+        return unit
+    return specialize_forward_calls(unit, "dense")
+
+
+def specialize_forward_unit(unit):
+    if not re.search(r"constexpr int NUM_ELEMENTS = [234];", unit):
+        return unit
+
+    groups = set()
+
+    def specialize(match):
+        name, body = match[2], match[3]
+        if "mix_weights(" not in body:
+            return match[0]
+        groups.add(name)
+        body = body.replace("mix_weights(", "forward_weights<DenseAttributes>(")
+        return "template<bool DenseAttributes>\n" + match[1] + body
+
+    unit = re.sub(r"(^__device__ [^\n]*?\b(group_\d+)\()(.*?^\})", specialize,
+                  unit, flags=re.MULTILINE | re.DOTALL)
+    if not groups:
+        return unit
+
+    helper = """template<bool DenseAttributes>
+__device__ __forceinline__ float2 forward_weights(
+    const Element* weights, const Element* rw, const Element* attrs, const Element* ra,
+    Index node, int path_channel, unsigned active
+) {
+    if constexpr (!DenseAttributes)
+        return mix_weights(weights, rw, attrs, ra, node, path_channel, active);
+    const auto* row = attrs + node * NUM_ELEMENTS;
+    float result = 0;
+    #pragma unroll
+    for (int element = 0; element < NUM_ELEMENTS; ++element) {
+        const Index address = Index(element) * WEIGHT_SIZE + path_channel;
+        result = fma(row[element], weights[address], result);
+    }
+    return {result, 0};
+}
+
+"""
+    unit = unit.replace("struct SparseAttributes {", helper + "struct SparseAttributes {", 1)
+    switch = "    if (__any_sync(0xffffffffu, active != 0)) {"
+    assert unit.count(switch) == 1
+    unit = unit.replace(switch, """    const bool dense_attributes = __all_sync(
+        0xffffffffu, !valid || active == (1u << NUM_ELEMENTS) - 1);
+""" + switch, 1)
+
+    return specialize_forward_calls(unit, "dense_attributes", groups)
+
 
 
 GROUP = re.compile(r"^__device__[^\n]*\bgroup_(\d+)\(\n(.*?)^\}", re.MULTILINE | re.DOTALL)
@@ -345,7 +563,7 @@ def forward_cost(source, *, element_size=None):
     return layout, counts, work, peak
 
 
-def _prefer_cached_forward(private, cached, words, requested_threads):
+def prefer_cached_forward(private, cached, words, requested_threads):
     if not (private and cached):
         return False
     private_work, cached_work = words * private[2], cached[2]
@@ -361,7 +579,7 @@ def _prefer_cached_forward(private, cached, words, requested_threads):
     return cached_work < private_work
 
 
-def _improves(control, trial):
+def improves_forward_layout(control, trial):
     if control == trial:
         return True
     old, new = forward_cost(control), forward_cost(trial)
@@ -496,10 +714,10 @@ def emit_prefix(key, offset, case, rows, edges, pairs):
             for out, first, last in zip(variables, offsets[:-1], offsets[1:], strict=True):
                 code.append(f"    Element {out} = 0;")
                 if isinstance(expr, int):
-                    terms = _factored_row(out, entries[first:last], left, right, load, load,
+                    terms = factored_row(out, entries[first:last], left, right, load, load,
                                           same_input=left == right)
                 else:
-                    terms = _factored_row(out, entries[first:last], 0, 0,
+                    terms = factored_row(out, entries[first:last], 0, 0,
                                           lambda i: value(left, i), operand,
                                           same_input=left == right)
                 code.extend(terms)

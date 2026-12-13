@@ -14,7 +14,7 @@ from ..couplings import (
 )
 from .cg_emit import (
     ATTRIBUTE_SPAN, ENTER, FIRST_PAIR_ADJOINT_SLOTS, LEAVE, PREPARE_VALUES, SCAN_ATTRIBUTE_SPAN, group_kernels,
-    preload_forward_attributes, projection_constant_bytes, rewrite_retained_operands, segmented_input_order,
+    projection_constant_bytes, rewrite_retained_operands, segmented_input_order,
     shard_projected_backward, share_reverse_attribute_state,
     specialize_attribute_output, specialize_initialization,
     specialize_launch, topological_lifetimes, use_contiguous_weight_rows, value_projection_kernel,
@@ -1173,15 +1173,15 @@ def channel_tile_work(work, limits, channel_tile):
 
 
 def reverse_window_pressure(plan, pairs, channel_tile):
-    from .cg_emit import _derivative_forest, _schedule_pair_forest
+    from .cg_emit import derivative_forest, schedule_pair_forest
 
     work, limits, _, tables, _ = plan
     data = {name: values for _, name, values in tables}
     nodes, roots = data["CG_NODES"], data["CG_ROOTS"]
     peak = weighted = 0
     for (nb, ne, rb, re), cost, limit in zip(data["CG_GROUPS"], work, limits, strict=True):
-        heads, children, _ = _derivative_forest(nodes[nb:ne], roots[rb:re])
-        live = _schedule_pair_forest(heads, children, pairs)
+        heads, children, _ = derivative_forest(nodes[nb:ne], roots[rb:re])
+        live = schedule_pair_forest(heads, children, pairs)
         peak = max(peak, live)
         weighted += live * cost * ((limit + channel_tile - 1) // channel_tile)
     return peak, weighted
@@ -2078,6 +2078,8 @@ def make_segmented_source(preparation, *,
         projected = make_segmented_source(
             preparation, stage=stage, throughput=False, value_projection=True)
         if isinstance(projected, str) and "project_weights<<<" in projected:
+            from .forward import preload_forward_attributes
+
             preloaded = preload_forward_attributes(projected)
             if preloaded != projected:
                 return preloaded.replace(
@@ -2780,6 +2782,8 @@ def make_segmented_source(preparation, *,
         rendered = rendered.replace("using Element = float;", "using Element = double;")
         rendered = rendered.replace("float2", "double2").replace("float4", "double4")
     if pipeline_weights:
+        from .forward import preload_forward_attributes
+
         rendered = preload_forward_attributes(rendered, shared_mix=weight_batch > 1, pipeline_weights=True,
                                               defer_single_scale=defer_single_scale, active_groups=active_groups)
     if projected_shards:
