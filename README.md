@@ -13,6 +13,15 @@ High-performance SO(3)- and SO(2)-equivariant operators for graph neural network
 - **Differentiation and precision:** derivatives up to third order, with FP32/FP64 support.
 - **PyTorch integration:** easy integration into PyTorch models, with `torch.compile` and `AOTInductor` support.
 
+## What's new in 0.4.0
+
+- FP32 UVU and UVW convolutions can now [fuse the final linear layer of the radial network](https://hpc-ai-team.github.io/LunaEquivariance/operators/tensor_product_conv.html#fused-radial-projection).
+- Updated CUDA kernels accelerate FP32 and FP64 tensor products and convolutions, including aggregation at high-degree nodes. `o3.SymmetricContraction` also runs faster on CUDA.
+- Wrapping an e3nn tensor product now respects the requested dtype for its internal weights.
+- **API change** — `o3` and `nn` no longer forward missing attributes to e3nn. Import those operators directly from `e3nn`.
+
+See the [full changelog](CHANGELOG.md) for details and earlier releases.
+
 ## Installation and user guides
 
 Install PyTorch first, then install LunaEquivariance:
@@ -120,6 +129,14 @@ report = check_compatibility(
     conv, (x, edge_attr, weight), kwargs={"graph": graph}, derivative_order=2,
 )
 ```
+
+## Agent skills
+
+The [LunaEq skill](skills/lunaeq/SKILL.md) helps coding agents integrate LunaEquivariance into existing PyTorch models, identify compatible operators, and verify numerical accuracy and performance.
+
+**Example prompt**
+
+> Follow the instructions in skills/lunaeq/SKILL.md to accelerate this model with LunaEquivariance. Verify numerical accuracy and benchmark inference and training against the original implementation.
 
 ## Performance
 
