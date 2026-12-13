@@ -73,12 +73,14 @@ def symmetric_contraction_backward(x, weights, attrs, g, needs, config):
     )
 
 
+def _fake_gradients(inputs, needs):
+    return tuple(torch.empty_like(value, memory_format=torch.contiguous_format) if needed else None
+                 for value, needed in zip(inputs, needs))
+
+
 @symmetric_contraction_backward.register_fake
 def backward_fake(x, weights, attrs, g, needs, config):
-    return tuple(
-        torch.empty_like(value, memory_format=torch.contiguous_format) if needed else None
-        for value, needed in zip((x, weights, attrs), needs)
-    )
+    return _fake_gradients((x, weights, attrs), needs)
 
 
 @torch.library.custom_op(
@@ -106,10 +108,7 @@ def symmetric_contraction_double_backward(x, weights, attrs, g, rx, rw, ra, need
 
 @symmetric_contraction_double_backward.register_fake
 def double_backward_fake(x, weights, attrs, g, rx, rw, ra, needs, config):
-    return tuple(
-        torch.empty_like(value, memory_format=torch.contiguous_format) if needed else None
-        for value, needed in zip((x, weights, attrs, g), needs)
-    )
+    return _fake_gradients((x, weights, attrs, g), needs)
 
 
 @torch.library.custom_op(
@@ -132,28 +131,25 @@ def symmetric_contraction_triple_backward(x, weights, attrs, g, rx, rw, ra, bx, 
 
 @symmetric_contraction_triple_backward.register_fake
 def triple_backward_fake(x, weights, attrs, g, rx, rw, ra, bx, bw, ba, bg, needs, config):
-    return tuple(
-        torch.empty_like(value, memory_format=torch.contiguous_format) if needed else None
-        for value, needed in zip((x, weights, attrs, g, rx, rw, ra), needs)
-    )
+    return _fake_gradients((x, weights, attrs, g, rx, rw, ra), needs)
+
+
+def _save_autograd_context(ctx, config, tensors):
+    ctx.set_materialize_grads(False)
+    ctx.save_for_backward(*tensors)
+    ctx.config = config
 
 
 def forward_setup(ctx, inputs, output):
-    ctx.set_materialize_grads(False)
-    ctx.save_for_backward(*inputs[:3])
-    ctx.config = inputs[3]
+    _save_autograd_context(ctx, inputs[-1], inputs[:3])
 
 
 def backward_setup(ctx, inputs, output):
-    ctx.set_materialize_grads(False)
-    ctx.save_for_backward(*inputs[:4])
-    ctx.config = inputs[5]
+    _save_autograd_context(ctx, inputs[-1], inputs[:4])
 
 
 def double_backward_setup(ctx, inputs, output):
-    ctx.set_materialize_grads(False)
-    ctx.save_for_backward(*inputs[:7])
-    ctx.config = inputs[8]
+    _save_autograd_context(ctx, inputs[-1], inputs[:7])
 
 
 def symmetric_contraction(x, weights, attrs, irreps_in, irreps_out, correlation=3, *, use_reduced_cg=True):
@@ -169,9 +165,7 @@ class SymmetricContractionForward(torch.autograd.Function):
     def forward(ctx, x, weights, attrs, config):
         if x.ndim != 2:
             raise ValueError("SymmetricContraction expects a 2D input [atoms, irreps_in.dim]")
-        ctx.config = config
-        ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, weights, attrs)
+        _save_autograd_context(ctx, config, (x, weights, attrs))
         return symmetric_contraction_forward(x, weights, attrs, config)
 
     @staticmethod
@@ -189,9 +183,7 @@ class SymmetricContractionForward(torch.autograd.Function):
 class SymmetricContractionBackward(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weights, attrs, g, needs, config):
-        ctx.config = config
-        ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, weights, attrs, g)
+        _save_autograd_context(ctx, config, (x, weights, attrs, g))
         return symmetric_contraction_backward(x, weights, attrs, g, needs, config)
 
     @staticmethod
@@ -209,9 +201,7 @@ class SymmetricContractionBackward(torch.autograd.Function):
 class SymmetricContractionDoubleBackward(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weights, attrs, g, rx, rw, ra, needs, config):
-        ctx.config = config
-        ctx.set_materialize_grads(False)
-        ctx.save_for_backward(x, weights, attrs, g, rx, rw, ra)
+        _save_autograd_context(ctx, config, (x, weights, attrs, g, rx, rw, ra))
         return symmetric_contraction_double_backward(x, weights, attrs, g, rx, rw, ra, needs, config)
 
     @staticmethod

@@ -101,7 +101,7 @@ torch.testing.assert_close(functional, y)
 
 ## Performance
 
-FP32 benchmarks on NVIDIA H100. The PyTorch baseline uses the MACE implementation.
+FP32 benchmarks on NVIDIA H100. The LunaEq series was remeasured with the configuration below. The e3nn (MACE) and cuEq series use the original H100 measurements.
 
 - Input: 5,120 atoms, 128 channels per degree, `Lmax=2–6`
 - Output: `128x0e + 128x1o`
