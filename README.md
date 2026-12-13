@@ -27,7 +27,7 @@ See the [documentation](https://hpc-ai-team.github.io/LunaEquivariance/) for ins
 
 | Category | Operators |
 |---|---|
-| Tensor products | [`TensorProduct`](https://hpc-ai-team.github.io/LunaEquivariance/operators/tensor_product.html), [`TensorProductConv`](https://hpc-ai-team.github.io/LunaEquivariance/operators/tensor_product_conv.html), [`o3.SymmetricContraction`](https://hpc-ai-team.github.io/LunaEquivariance/operators/symmetric_contraction.html) |
+| Tensor products | [`TensorProduct`](https://hpc-ai-team.github.io/LunaEquivariance/operators/tensor_product.html), [`TensorProductConv (with optional radial projection)`](https://hpc-ai-team.github.io/LunaEquivariance/operators/tensor_product_conv.html), [`o3.SymmetricContraction`](https://hpc-ai-team.github.io/LunaEquivariance/operators/symmetric_contraction.html) |
 | Geometry and linear layers | [`o3.SphericalHarmonics`](https://hpc-ai-team.github.io/LunaEquivariance/operators/spherical_harmonics.html), [`o3.Linear`](https://hpc-ai-team.github.io/LunaEquivariance/operators/linear.html), [`o3.Norm`](https://hpc-ai-team.github.io/LunaEquivariance/operators/norm.html) |
 | Activations and regularization | [`nn.Activation`](https://hpc-ai-team.github.io/LunaEquivariance/operators/activation.html), [`nn.Gate`](https://hpc-ai-team.github.io/LunaEquivariance/operators/gate.html), [`nn.NormActivation`](https://hpc-ai-team.github.io/LunaEquivariance/operators/norm_activation.html), [`nn.Dropout`](https://hpc-ai-team.github.io/LunaEquivariance/operators/dropout.html) |
 | Normalization | [`nn.EquivariantNorm`](https://hpc-ai-team.github.io/LunaEquivariance/operators/equivariant_norm.html), [`nn.GraphSoftmax`](https://hpc-ai-team.github.io/LunaEquivariance/operators/graph_softmax.html) |
@@ -76,6 +76,24 @@ weight = torch.randn(num_edges, conv.weight_numel, device="cuda", dtype=dtype, r
 
 # Forward
 y = conv(x, edge_attr, weight, graph=graph)  # (num_atoms, conv.irreps_out.dim)
+```
+
+> [!TIP]
+> **New: Fused radial projection**
+>
+> You can now [fuse the final linear layer of the radial MLP](https://hpc-ai-team.github.io/LunaEquivariance/operators/tensor_product_conv.html#fused-radial-projection) into TP convolutions.
+
+```python
+linear = torch.nn.Linear(128, conv.weight_numel, device="cuda")
+h = torch.randn(num_edges, 128, device="cuda")
+
+# Equivalent to conv(x, edge_attr, linear(h), graph=graph)
+y = conv(
+    x, edge_attr, graph=graph,
+    radial_features=h,
+    projection_weight=linear.weight,
+    projection_bias=linear.bias,
+)
 ```
 
 Using the functional interface with the same inputs:

@@ -53,7 +53,8 @@ The following operators are available as modules and functions. See the
      - Tensor products with ``uuu``, ``uvu`` and ``uvw`` connections
    * - :doc:`TensorProductConv <operators/tensor_product_conv>`
      - FP32/FP64
-     - Fused graph convolutions with ``uuu``, ``uvu`` and ``uvw`` connections
+     - Fused graph convolutions with ``uuu``, ``uvu`` and ``uvw`` connections.
+       UVU and UVW also support fused radial projection in FP32.
    * - :doc:`so2.rotation <operators/so2/rotation>`
      - FP32
      - Compact Wigner-D rotation rows from local coordinate frames
