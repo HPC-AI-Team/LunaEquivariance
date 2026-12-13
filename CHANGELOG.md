@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+- Add the [LunaEq agent skill](skills/lunaeq/SKILL.md) for integrating LunaEquivariance into PyTorch models.
+- Add fused radial projection to UVU and UVW convolutions. ([#10](https://github.com/HPC-AI-Team/LunaEquivariance/pull/10))
+- Optimize FP32 and FP64 tensor products and convolutions. ([#9](https://github.com/HPC-AI-Team/LunaEquivariance/pull/9))
+- Accelerate `o3.SymmetricContraction` CUDA kernels. ([#8](https://github.com/HPC-AI-Team/LunaEquivariance/pull/8))
+- Reorganize LunaTP modules and optimize convolution for high-degree nodes. ([#7](https://github.com/HPC-AI-Team/LunaEquivariance/pull/7))
+- **API change:** Remove automatic forwarding from `o3` and `nn` to e3nn. ([#6](https://github.com/HPC-AI-Team/LunaEquivariance/pull/6))
+- Fix weight dtype mismatches when wrapping e3nn tensor products. ([#5](https://github.com/HPC-AI-Team/LunaEquivariance/pull/5))
+
 ## 0.3.0
 
 - Add [TrimSO(2)](https://arxiv.org/abs/2610.20029) operators and `so2.models.optimize(model)` for eSEN, UMA, and EquiformerV3. ([#4](https://github.com/HPC-AI-Team/LunaEquivariance/pull/4))
