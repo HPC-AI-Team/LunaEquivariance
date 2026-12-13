@@ -3644,3 +3644,116 @@ def factor_second_adjoints(factor, input_adjoint):
         f"            product *= {value};",
     ))
     return code
+
+
+def pair_launch_fragments(workspace, stream, values, partial):
+    """Render launch and shared-memory attributes for the staged pair kernels."""
+    raw_buckets, prefix_buckets = workspace.raw_buckets, workspace.prefix_buckets
+    raw_transpose, prefix_transpose = workspace.raw_transpose, workspace.prefix_transpose
+
+    def prefix_grid(tiles, compact):
+        return (f"(count * {compact} + 31) / 32" if compact else
+                f"PREFIX_TILE_SUPPORT ? count * {tiles} : prefix_blocks")
+
+    def launch_pack(raw, buckets):
+        return "\n".join(
+            f"                pack_prefix_warps<{raw}, {compact}>"
+            f"<<<dim3({prefix_grid(tiles, compact)}, {size}), 32 * PACK_WARPS, {width} * 32 * sizeof(PackedJet), {stream}>>>"
+            f"(xp, r_x, b_x, {values}, count, {first}, {tiles});"
+            for first, size, width, tiles, compact in buckets
+        )
+
+    def pack_attributes(raw, buckets):
+        return "".join(
+            f"        C10_CUDA_CHECK(cudaFuncSetAttribute(pack_prefix_warps<{raw}, {compact}>, "
+            "cudaFuncAttributeMaxDynamicSharedMemorySize, shared));\n"
+            for compact in sorted({row[-1] for row in buckets} or {0})
+        )
+
+    def launch_transpose(raw, buckets):
+        parts = []
+        for first, size, width, support, compact in buckets:
+            blocks = prefix_grid(support, compact)
+            if not compact:
+                blocks = f"({blocks})"
+            parts.append(
+                f"                    transpose_prefix_warps<{raw}, {compact}><<<dim3({blocks}, {size}), "
+                f"PREFIX_WARPS * 32, ({width} + MAX_PAIR_SIZE) * 32 * sizeof(PackedJet), {stream}>>>"
+                f"(xp, r_x, b_x, {values}, {partial}, dxp, drxp, count, {first}, {support});"
+            )
+        return "\n".join(parts)
+
+    transpose_attributes = "\n".join(
+        f"    C10_CUDA_CHECK(cudaFuncSetAttribute(transpose_prefix_warps<{raw}, {compact}>, "
+        "cudaFuncAttributeMaxDynamicSharedMemorySize, (MAX_PREFIX_INPUT + MAX_PAIR_SIZE) * 32 * sizeof(PackedJet)));"
+        for raw, buckets in (("true", raw_transpose), ("false", prefix_transpose))
+        for compact in sorted({row[-1] for row in buckets})
+    )
+
+    return dict(
+        raw_pack_attributes=pack_attributes("true", raw_buckets), prefix_pack_attributes=pack_attributes("false", prefix_buckets),
+        prefix_pack_launch=launch_pack("false", prefix_buckets), raw_pack_launch=launch_pack("true", raw_buckets),
+        prefix_grad_launch=launch_transpose("false", prefix_transpose),
+        raw_grad_launch=launch_transpose("true", raw_transpose), transpose_attributes=transpose_attributes,
+    )
+
+
+def cohort_launch_fragments(
+    windows, *, register_input_adjoint, shared_prefixes, fill_staged_grid, sm_count, resident_blocks,
+    split_register_work, bounded_pair_scope, partition_bands, paired_bands, whole_bands, uniform_bands,
+    direct_row_fusion, walk_work, shared_adjoint_slots,
+):
+    """Render the launch-time split policy and location of each cohort's cuts."""
+    channel_tile, work_budget = windows.tile, windows.budget
+    channel_windows, projected_windows = windows.channel_windows, windows.projected_windows
+    private_input_adjoint, wide_masks = windows.private_input_adjoint, windows.wide_masks
+    target_slices = ("REGISTER_INPUT_WAVES * resident / jobs" if register_input_adjoint
+                     else f'{"(COHORT_COUNT > 1 ? 8 : 4)" if shared_prefixes else "4"} * resident / jobs')
+    slice_limit = "cohort.max_slices"
+    if fill_staged_grid:
+        base_slices = f"(cohort.slices > {sm_count} ? cohort.slices : 64)"
+        slice_limit = ("std::min<Index>(cohort.max_slices, std::max<Index>("
+                       f"{base_slices}, (4 * resident + jobs - 1) / jobs))")
+    band_waves = "1 + (!SHARED_BAND_MASKS && (!FULL_BAND_COVERAGE || need_a || need_ra))"
+    minimum_ctas = "(resident + 2) / 3" if projected_windows else f"resident * ({band_waves})"
+    if channel_windows and not private_input_adjoint:
+        minimum_ctas = "2 * resident" if resident_blocks <= 2 else "(5 * resident + 1) / 2"
+    select_cuts = SELECT_CUTS.replace("$minimum_ctas", minimum_ctas) if channel_windows else (
+        f"                const int slices = std::min<Index>({slice_limit}, std::max<Index>(\n"
+        f"                    cohort.slices, {target_slices}));\n"
+    )
+    if split_register_work:
+        select_cuts = "                const int slices = split_register_work ? 2 : 1;\n"
+    if bounded_pair_scope:
+        select_cuts = select_cuts.replace("4 * resident / jobs", "resident / jobs")
+    minimum_slices = 1
+    # Limit the work per CTA as well as filling the resident grid.
+    work_per_cta = 2 * work_budget
+    narrow_bands = partition_bands and channel_tile < 32 and not paired_bands
+    if narrow_bands:
+        select_cuts += CHOOSE_NARROW_BANDS
+    if whole_bands or paired_bands:
+        select_cuts = "                const int slices = 1;\n"
+    elif uniform_bands and (projected_windows or direct_row_fusion) and walk_work > work_per_cta:
+        minimum_slices = (walk_work + work_per_cta - 1) // work_per_cta
+        work_cut = f"slices < {minimum_slices}"
+        if shared_adjoint_slots:
+            # Fill the last resident wave without starting another for a short atom grid.
+            extra_cut = f"""                const Index tail_ctas = jobs * {minimum_slices} % resident;
+            const bool extra_cut = tiles * {minimum_slices} < resident && tail_ctas && tail_ctas + jobs <= resident;
+"""
+            select_cuts = extra_cut + select_cuts
+            work_cut += " + extra_cut"
+        if wide_masks or direct_row_fusion:
+            work_cut = f"(jobs < 4 * resident && {work_cut})"
+        select_cuts = select_cuts.replace(
+            "tiles * (BAND_OFFSETS[slices] - BAND_OFFSETS[slices - 1]) < " + minimum_ctas,
+            f"({work_cut} || "
+            f"tiles * (BAND_OFFSETS[slices] - BAND_OFFSETS[slices - 1]) < {minimum_ctas})",
+        )
+    cohort_cuts = COHORT_CUTS if channel_windows else (
+        "                batch.cuts[position] = cohort.cut + (slices - 1) * (cohort.max_slices + 1);\n"
+        "                batch.channel_tiles = cohort.channel_tiles;\n"
+    )
+
+    return select_cuts, cohort_cuts, minimum_ctas, minimum_slices, narrow_bands

@@ -2,14 +2,18 @@
 
 import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from itertools import accumulate
 from string import Template
 
+from ..couplings import reuse_primitive_prefixes, select_private_bases
 from .cg_emit import (
-    ATTRIBUTE_SPAN, SCAN_ATTRIBUTE_SPAN, factored_row, bind_scope_loads, prefix_keys,
+    ATTRIBUTE_SPAN, ENTER, LEAVE, SCAN_ATTRIBUTE_SPAN, bind_scope_loads, factored_row, prefix_keys,
+    topological_lifetimes,
 )
 from .segmented import (
-    INIT, NAMESPACE, TERMS_PER_SLICE, WEIGHT_MIX, balanced_cuts, contraction_initializer,
+    INIT, NAMESPACE, TERMS_PER_SLICE, WEIGHT_MIX, balanced_cuts, channel_tile_work, compact_scope_tiles,
+    contraction_initializer, make_plan,
 )
 from .utils import (
     BLOCK_SIZE, CACHE_ACCESS_COST, CGPreparation, CUDA_STREAM_EVENT, DEFAULT_BLOCK_SHARED_BYTES, HOT_PAIR_MIN_SLICES,
@@ -37,6 +41,293 @@ def short_value_scope(meta, graph=None, *, max_slices=2):
     if (edges + mixing) * (meta["channels"] * len(widths)) > max_slices * TERMS_PER_SLICE * sum(widths):
         return 0
     return max(64, sum(node["irrep_dim"] for node in couplings))
+
+
+def private_weight_fields(roots, projection):
+    offsets = tuple(dict.fromkeys(root[1] for root in roots))
+    if projection is None:
+        return len(offsets), len(offsets)
+    rows = [projection[0][offset] for offset in offsets]
+    uses = Counter(source for row in rows for source, _ in row)
+    active = peak = len(uses)
+    for row in rows:
+        if len(row) == 1 and row[0][1] == 1.:
+            continue
+        active += 1
+        peak = max(peak, active)
+        for source, _ in row:
+            uses[source] -= 1
+            active -= uses[source] == 0
+    return active, peak
+
+
+def private_scope_work(plan, layout, projection, channel_tile, raw_widths=(), channels=0, setup=0):
+    work, widths = plan[:2]
+    if raw_widths:
+        from .cg_emit import private_cg_work
+
+        groups, nodes, roots = (layout[key] for key in ("CG_GROUPS", "CG_NODES", "CG_ROOTS"))
+        rows, edges = layout["CG_ROWS"], layout["CG_EDGES"]
+        group_rows = (sum(work) > 2 * TERMS_PER_SLICE or
+                      channel_tile_work(work, widths, channel_tile) >= TERMS_PER_SLICE * ((channels + channel_tile - 1) // channel_tile))
+        work = [setup + private_cg_work(nodes[n0:n1], roots[p0:p1], rows, edges, raw_widths, group_rows)
+                for n0, n1, p0, p1 in groups]
+    score = channel_tile_work(work, widths, channel_tile)
+    roots = layout["CG_ROOTS"]
+    for width, (_, _, first, last) in zip(widths, layout["CG_GROUPS"], strict=True):
+        limits = {offset: limit for _, offset, limit, _, _ in roots[first:last]}
+        if projection is not None:
+            weights, support = projection
+            rows = {offset: weights[offset] for offset in limits}
+            terms = sum(len(row) for offset, row in rows.items() if row != ((offset, 1.),))
+            score += terms * ((width + channel_tile - 1) // channel_tile)
+            limits = {source: support[source] for row in rows.values() for source, _ in row}
+        score += sum((limit + channel_tile - 1) // channel_tile for limit in limits.values())
+    return score
+
+
+def private_basis_candidates(cg_meta, paths, limits, offsets, factors, channel_tile):
+    current = cg_meta["cg_dag"]
+    roots = {root["selected_basis_id"]: root for root in current["roots"]}
+    dtype = cg_meta.get("source_dtype", "float64")
+    choices = select_private_bases(
+        dict(current, roots=tuple(roots[basis] for basis in paths)), factors, limits,
+        cg_meta["input_dim"], dtype, channel_tile)
+    for i, selected in enumerate(choices):
+        if selected is None or len(selected.weights) != len(paths):
+            if i == 0:
+                # A one-dimensional polynomial space needs only a reorientation.
+                oriented = reuse_primitive_prefixes(current, limits, channel_tile, dtype)
+                yield None if oriented is current else (dict(cg_meta, cg_dag=oriented), limits, factors, None)
+            continue
+        graph = dict(selected.graph, roots=tuple(
+            dict(root, selected_basis_id=basis) for basis, root in zip(paths, selected.graph["roots"], strict=True)))
+        support = {basis: selected.limits[i] for i, basis in enumerate(paths)}
+        factor_table = {basis: selected.factors[i] for i, basis in enumerate(paths)}
+        weights = {offsets[basis]: tuple((offsets[old], weight) for old, weight in row)
+                   for basis, row in zip(paths, selected.weights, strict=True)}
+        yield dict(cg_meta, cg_dag=graph), support, factor_table, (weights, {offsets[i]: limits[i] for i in paths})
+
+
+@dataclass(frozen=True)
+class PrivateValuePlan:
+    basis: tuple
+    windows: tuple
+    threads: int
+    compact_tiles: bool
+    live_fields: int
+    lane_budget: int
+    long_register_scope: bool
+    wide_private: bool
+    private_register_pressure: bool
+    register_attributes: int
+    complete_attributes: int
+    feature_prefix: int
+    balance_values: bool
+    output_spans: tuple
+
+
+def plan_private_value_windows(
+    cg_meta, basis_paths, offsets, limits, root_factors, *, short_scope, channel_tile, planes, requested_threads,
+    forward, full_support, warp_attributes, compact_tiles, balanced_scope, output_scopes, partial_scopes,
+):
+    """Choose a value walk and CTA shape that fit the private register budget."""
+    meta = cg_meta
+    channels = meta["channels"]
+    channel_tiles = (channels + channel_tile - 1) // channel_tile
+    out_components = len(meta["output_offsets"])
+    attributes = meta["num_elements"]
+    element_size = meta.get("element_size", 4)
+    words_per_element = element_size // 4
+    inline_projection = None
+    output_spans = ()
+    register_attributes = complete_attributes = feature_prefix = 0
+    wide_private = balance_values = False
+
+    def plan_private_scope(capacity, channel_scopes=False, basis=None, pressure=None):
+        topology, support, weights = (cg_meta, limits, inline_projection) if basis is None else basis
+        for depth_first in (False, True):
+            plan = make_plan(topology, basis_paths, offsets, support, capacity, single_scope=True,
+                             depth_first=depth_first, output_scopes=output_scopes,
+                             channel_scopes=channel_scopes)
+            if plan is None:
+                return None
+            scopes = len(plan[0])
+            if (not (output_scopes or partial_scopes) and scopes != 1) or (partial_scopes and scopes > 128):
+                return None
+            layout = {name: values for _, name, values in plan[3]}
+            roots = layout["CG_ROOTS"]
+            live_fields = planes
+            for node_begin, node_end, root_begin, root_end in layout["CG_GROUPS"]:
+                live = peak = 0
+                nodes = layout["CG_NODES"][node_begin:node_end]
+                for phase, node, _ in topological_lifetimes(nodes, {}):
+                    if phase == ENTER:
+                        live += node[3]
+                        peak = max(peak, live)
+                    elif phase == LEAVE:
+                        live -= node[3]
+                active, mix_peak = private_weight_fields(roots[root_begin:root_end], weights)
+                # All projected weights exist during the CG walk. Their source weights
+                # can be released at the last combination, before CG temporaries exist.
+                live_fields = max(live_fields, planes + max(peak + active, mix_peak))
+            if live_fields * words_per_element <= 255:
+                return plan, layout, live_fields
+            if pressure is not None:
+                pressure.append(live_fields)
+        return None
+
+    def compact_private_scope(scope, basis=None):
+        support = limits if basis is None else basis[1]
+        if partial_scopes and not output_scopes and len(set(support.values())) > 1:
+            supported = plan_private_scope(short_scope, channel_scopes=True, basis=basis)
+            if supported and compact_scope_tiles(supported[0][1], channel_tile, channel_tiles):
+                def active_work(plan):
+                    return sum((work + planes) * ((width + channel_tile - 1) // channel_tile)
+                               for work, width in zip(*plan[:2], strict=True))
+
+                # Channel scopes repeat tile setup only on owners of useful work.
+                if 5 * active_work(supported[0]) <= 4 * active_work(scope[0]):
+                    return supported, True
+        return scope, False
+
+    def active_owners(scope):
+        return sum((width + channel_tile - 1) // channel_tile for width in scope[0][1])
+
+    private = plan_private_scope(short_scope)
+    if private is None:
+        return None
+    finalized = None
+    if forward and partial_scopes:
+        candidates = private_basis_candidates(cg_meta, basis_paths, limits, offsets, root_factors, channel_tile)
+        for index, candidate in enumerate(candidates):
+            if candidate is None:
+                continue
+            topology, support, _, weights = candidate
+            alternate = None
+            capacities = (short_scope, 3 * short_scope // 4)
+            if weights is not None:
+                capacities = (short_scope, 7 * short_scope // 8, capacities[-1])
+            sizes = iter(capacities)
+            capacity = next(sizes)
+            while capacity > 0:
+                pressure = []
+                alternate = plan_private_scope(
+                    capacity, basis=(topology, support, weights), pressure=pressure)
+                if alternate is not None:
+                    break
+                smaller = next(sizes, 0)
+                if not smaller and weights is not None and pressure:
+                    # Scale the CG window to the space its measured live values can occupy.
+                    available = 255 // words_per_element - planes
+                    needed = min(pressure) - planes
+                    smaller = 8 * ((capacity * available // needed) // 8)
+                capacity = smaller
+            if alternate is not None:
+                widths = tuple(stride for _, stride, _ in component_layout(meta, "input")) if index else ()
+                setup = meta["input_dim"] + out_components + attributes
+                old_work = private_scope_work(*private[:2], inline_projection, channel_tile, widths, channels, setup)
+                new_work = private_scope_work(*alternate[:2], weights, channel_tile, widths, channels, setup)
+                def resident(live):
+                    registers = meta.get("regs_per_multiprocessor", 64 * 1024)
+                    return max(1, registers // (32 * min(255, live * words_per_element)))
+                improved = new_work < old_work
+                if index and improved:
+                    improved = (new_work * resident(private[2]) < old_work * resident(alternate[2]) and
+                                new_work * alternate[2] < old_work * private[2])
+                if index and improved:
+                    prior_scope = compact_private_scope(private)
+                    trial_scope = compact_private_scope(alternate, (topology, support, weights))
+                    prior_plan, trial_plan = prior_scope[0], trial_scope[0]
+                    if prior_plan is not private:
+                        old_work = private_scope_work(*prior_plan[:2], inline_projection, channel_tile, widths, channels, setup)
+                    if trial_plan is not alternate:
+                        new_work = private_scope_work(*trial_plan[:2], weights, channel_tile, widths, channels, setup)
+                    improved = (new_work < old_work and active_owners(trial_plan) <= active_owners(prior_plan) and
+                                new_work * resident(prior_plan[2]) < old_work * resident(trial_plan[2]) and
+                                new_work * trial_plan[2] < old_work * prior_plan[2])
+                    finalized = trial_scope if improved else prior_scope
+                if improved:
+                    private = alternate
+                    cg_meta, limits, root_factors, inline_projection = candidate
+    private, compacted = finalized if finalized is not None else compact_private_scope(private)
+    compact_tiles = compact_tiles or compacted
+    cg_plan, layout, live_fields = private
+    registers = meta.get("regs_per_multiprocessor", 64 * 1024)
+    processors = meta.get("multiprocessor_count", 1)
+    lane_budget = registers // (24 * 32 * words_per_element)
+    scope_budget = registers // (16 * 32 * words_per_element)
+    private_register_pressure = (
+        (compact_tiles or words_per_element > 1) and not balanced_scope and live_fields > scope_budget)
+    private_geometry = full_support and partial_scopes and warp_attributes and requested_threads > 64
+    if private_geometry and lane_budget < live_fields <= scope_budget:
+        # Lower repeated input traffic while preserving register residency.
+        capacity = 16 * ((scope_budget - planes) // 16)
+        wider = plan_private_scope(capacity) if capacity > short_scope else None
+        if wider is not None:
+            wider_plan, _, wider_fields = wider
+            wider_scopes = len(wider_plan[0])
+            if (processors <= wider_scopes * channel_tiles and wider_scopes < len(cg_plan[0])
+                    and wider_fields <= scope_budget
+                    and 2 * requested_threads * wider_fields * words_per_element <= registers):
+                cg_plan, layout, live_fields = wider
+    scopes = len(cg_plan[0])
+    roots = layout["CG_ROOTS"]
+    if output_scopes and not partial_scopes:
+        spans = []
+        for _, _, begin, end in layout["CG_GROUPS"]:
+            outputs = {(root[3], root[3] + root[4]) for root in roots[begin:end]}
+            if len(outputs) != 1:
+                return None
+            spans.append(outputs.pop())
+        if [i for begin, end in spans for i in range(begin, end)] != list(range(out_components)):
+            return None
+        output_spans = tuple(spans)
+    long_register_scope = live_fields > lane_budget
+    # Use immediate lanes when the entire attribute row fits in four
+    # registers and the CG scope has work to overlap the extra loads.
+    attrs = meta["num_elements"]
+    if (not long_register_scope and 1 < attrs <= 16 // element_size
+            and layout["CG_NODES"] and not (output_scopes or partial_scopes)):
+        register_attributes = attrs
+        balance_values = not full_support
+    if register_attributes and full_support:
+        # Limit the input values that overlap the weight-row temporaries.
+        feature_prefix = min(8, meta["input_dim"])
+        nodes = layout["CG_NODES"]
+        if all(lhs < 0 for _, lhs, _, _, _ in nodes):
+            # A direct CG scope can reorder independent rows to shorten input live ranges.
+            spare_registers = lane_budget - live_fields
+            room_for_partials = spare_registers >= feature_prefix + 2 * attrs
+
+            def locality(node):
+                start, lhs, rhs, size, _ = node
+                first, last = sorted((~lhs, rhs))
+                locality = last if room_for_partials else last - first
+                return (locality, first, last, -size, start)
+
+            cg_plan = (*cg_plan[:3], tuple(
+                (kind, name, sorted(values, key=locality) if name == "CG_NODES" else values)
+                for kind, name, values in cg_plan[3]), cg_plan[4])
+            row_offsets = layout["CG_ROWS"]
+            # A scalar output has no independent row to overlap with its dot product.
+            balance_values = room_for_partials and any(
+                size == 1 and row_offsets[row + 1] - row_offsets[row] >= 10
+                for _, _, _, size, row in nodes)
+    threads = min(64, requested_threads) if long_register_scope else requested_threads
+    # Amortize private dispatch when the independent scopes and registers can support wider CTAs.
+    if long_register_scope and private_geometry and scopes * channel_tiles >= processors:
+        threads = next((size for size in (requested_threads, requested_threads // 2)
+                        if size > threads and 2 * size * live_fields * words_per_element <= registers), threads)
+        wide_private = threads > 64
+        if wide_private and live_fields <= scope_budget and 1 < attrs <= 16 // element_size:
+            complete_attributes = attrs
+
+    return PrivateValuePlan(
+        (cg_meta, limits, root_factors, inline_projection), cg_plan, threads, compact_tiles, live_fields,
+        lane_budget, long_register_scope, wide_private, private_register_pressure, register_attributes,
+        complete_attributes, feature_prefix, balance_values, output_spans,
+    )
 
 
 def projected_subwarp_forward(meta, preparation):

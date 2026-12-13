@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache, partial
 from itertools import accumulate, groupby
 from string import Template
+from typing import NamedTuple
 
 from . import cg_emit
 from ..couplings import (
@@ -3525,622 +3526,63 @@ def pair_launch_ranges(groups, layout, *, transpose=False):
     return static_groups, raw, [launch for _, launch in prefixes]
 
 
-def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, order=3, allow_channel_windows=True,
-                   shared_memory_limit=None, global_workspace=False, require_register_windows=False):
-    original_projection = projection
-    original = meta["cg_dag"]["weight_members"]
-    if any(members != ((basis, 1.),) for basis, members in enumerate(original)):
-        if projection is None:
-            projection = original
-        else:
-            merged = []
-            for row in projection:
-                weights = defaultdict(float)
-                for basis, scale in row:
-                    for path, coefficient in original[basis]:
-                        weights[path] += scale * coefficient
-                merged.append(tuple((path, value) for path, value in weights.items() if value))
-            projection = merged
-    element_size = meta.get("element_size", 4)
-    words_per_element = element_size // 4
-    raw_weights = meta.get("raw_register_weights", False)
-    regular_first = (raw_weights and order == 1 and element_size > 4
-                     and all(width == meta["channels"] for width in (*meta["input_channels"], *meta["output_channels"])))
-    inline_projection = raw_weights and not right_pairs and projection is not None
-    if inline_projection and order and materialize_original_weights(meta, projection, order):
-        inline_projection = False
-    mixed_prefix = (raw_weights and projection is not None) or element_size == 8
-    output_dim = len(meta["output_offsets"])
-    primal_fields = 1 + (order >= 2)
-    adjoint_fields = (1 + (order == 3)) if order else 0
-    input_fields = primal_fields + adjoint_fields + (order == 3)
-    output_attr_fields = max(1, order) * output_dim + adjoint_fields * meta["num_elements"]
-    jet_bytes = element_size << max(0, order - 1)
-    planes = input_fields * meta["input_dim"] + output_attr_fields
-    shared_limit = (shared_memory_budget(meta, 2) if shared_memory_limit is None
-                    else min(shared_memory_limit, shared_memory_budget(meta)))
-    band_budget = shared_memory_budget(meta, 3)
-    if global_workspace:
-        shared_limit = (1 << 31) - 1
-    shared_prefixes = any(p.left >= meta["input_dim"] for p in right_pairs)
-    fill_staged_grid = shared_prefixes and meta.get("fill_staged_grid", False)
-    plan = depth_first_plan(meta, limits, graph, factors, projection, 1024 if shared_prefixes else 384,
-                            reverse=bool(order))
-    if plan is None:
-        return None
-    work, group_limits, count, tables = plan
-    weight_channels = meta["channels"]
-    owner_channels = weight_channels
-    if shared_prefixes or (order == 3 and right_pairs):
-        # Packed Jets only cover channels reached by a contraction or a cached coupling.
-        root_channels = max(group_limits, default=0)
-        pair_channels = max((pair.limit for pair in right_pairs), default=0)
-        owner_channels = max(root_channels, pair_channels) or weight_channels
-    projection_stride = "CHANNELS" if owner_channels == weight_channels else "WEIGHT_CHANNELS"
-    channel_tile = 32
-    tiles = (owner_channels + channel_tile - 1) // channel_tile
-    active_inputs = sum(meta["input_channels"])
-    input_capacity = meta["input_dim"] * meta["channels"]
-    sparse_channels = not shared_prefixes and 4 * active_inputs <= 3 * input_capacity
-    # Short mixed-width walks can accumulate each raw adjoint in registers and
-    # write it once per group, while keeping one common scope for both atom rows.
-    register_input_adjoint = (
-        order == 2 and sparse_channels and not right_pairs
-        and REGISTER_GROUP_WORK < sum(work) <= 6 * REGISTER_GROUP_WORK
-        and max(work) <= REGISTER_GROUP_WORK
-        and 2 * channel_tile * planes * element_size <= shared_limit
-    )
-    retained_projection = order == 3 and meta["use_reduced_cg"] and projection is not None and not right_pairs
-    window_work, peak_work = sum(work), max(work, default=0)
-    can_share_work = window_work > 2 * REGISTER_GROUP_WORK
-    plane_bytes = channel_tile * element_size
-    needs_expansion = (window_work > 18 * REGISTER_GROUP_WORK or peak_work > REGISTER_GROUP_WORK
-                       or 2 * plane_bytes * planes > shared_limit)
-    register_window_planes = planes - adjoint_fields * meta["input_dim"] - 2 * output_dim
-    attribute_planes = adjoint_fields * meta["num_elements"]
-    two_row_bytes = 2 * plane_bytes * register_window_planes
-    trim_attribute_tail = two_row_bytes - 2 * plane_bytes * attribute_planes <= shared_limit < two_row_bytes
-    # The packed layout admits more resident work when the optional attribute
-    # tail alone would prevent ordinary two-row launches.
-    projected_windows = active_inputs == input_capacity and (
-        meta.get("projected_weight_windows", False)
-        or (retained_projection and (2 * window_work > TERMS_PER_SLICE
-                                     or (can_share_work and trim_attribute_tail)))
-    )
-    mask_words = (max(meta["input_dim"], len(work)) + 63) // 64
-    wider_windows = projected_windows or (retained_projection and (mask_words > 1 or needs_expansion))
-    mask_limit = 128 if wider_windows else 64
-    direct_windows = (meta["use_reduced_cg"] or projected_windows) and len(work) <= mask_limit
-    wide_masks = wider_windows and direct_windows and mask_words > 1
-    window_planes = planes
-    window_budget = REGISTER_GROUP_WORK
-    if wider_windows and direct_windows:
-        window_planes = register_window_planes
-        window_budget = PROJECTED_VALUE_GROUP_WORK * mask_words
-    window_bytes = 2 * plane_bytes * window_planes
-    minimum_window_bytes = window_bytes // 2 if retained_projection else window_bytes
-    optional_window_bytes = 0
-    if projected_windows:
-        # Attribute gradients extend the tile only on the launches that request them.
-        block_limit = shared_memory_budget(meta)
-        for tile_rows in (2, 1) if retained_projection else (2,):
-            full_bytes = tile_rows * plane_bytes * window_planes
-            active_bytes = tile_rows * plane_bytes * (window_planes - attribute_planes)
-            if active_bytes <= shared_limit and full_bytes <= block_limit:
-                optional_window_bytes = full_bytes
-                break
-    channel_windows = (
-        allow_channel_windows and not (raw_weights or global_workspace) and order == 3
-        and (direct_windows or sparse_channels)
-        and 0 < meta["input_dim"] <= (mask_limit if direct_windows else 32) and tiles > 1 and not right_pairs
-        and REGISTER_GROUP_WORK < window_work <= (18 if direct_windows else 6) * window_budget
-        and peak_work <= window_budget and (minimum_window_bytes <= shared_limit or optional_window_bytes > 0)
-    )
-    private_input_adjoint = channel_windows and direct_windows
-    if private_input_adjoint:
-        shared_limit = max(shared_limit, optional_window_bytes)
-    def issued_lanes(tile):
-        return tile * channel_tile_work(work, group_limits, tile)
+@dataclass(frozen=True)
+class PairTileGeometry:
+    order: int
+    channel_tile: int
+    contract_tile: int
+    threads: int
+    owner_channels: int
+    tiles: int
 
-    cooperate_bands = False
-    if private_input_adjoint and sparse_channels:
-        half_tile = channel_tile // 2
-        if 8 * issued_lanes(half_tile) <= 7 * issued_lanes(channel_tile):
-            channel_tile = half_tile
-            # Pair warps only when the channel groups fill their logical lanes.
-            cooperate_bands = 16 * issued_lanes(half_tile // 2) > 15 * issued_lanes(half_tile)
-            tiles = (owner_channels + channel_tile - 1) // channel_tile
-            plane_bytes = channel_tile * element_size
-    if require_register_windows and not private_input_adjoint:
-        return None
-    expanded_windows = private_input_adjoint and wider_windows and needs_expansion
-    if private_input_adjoint:
-        input_fields -= adjoint_fields
-        output_attr_fields -= 2 * output_dim
-        planes -= adjoint_fields * meta["input_dim"] + 2 * output_dim
-    warp_projection = order == 0 and inline_projection
-    wider_value_tile = order == 0 and (inline_projection or element_size == 8)
-    scope_cap = 1 if global_workspace or (
-        sparse_channels and not (register_input_adjoint or channel_windows or wider_value_tile)) else 2
-    arrays = {name: items for _, name, items in tables}
-    groups = arrays["CG_GROUPS"]
-    steps = arrays["CG_STEPS"]
-    nodes = arrays["CG_NODES"]
-    # Different mathematical operands can reuse a slot at disjoint times.
-    left_sources = [node[1] for node in nodes]
-    roots = arrays["CG_ROOTS"]
-    scalar_factors = arrays["CG_SCALAR_FACTORS"]
-    raw_widths = {
-        node["input_start"]: node["irrep_dim"]
-        for node in graph["nodes"] if node["kind"] == "input" and node["input_start"] < meta["input_dim"]
-    }
+
+@dataclass(frozen=True)
+class PairWorkspace:
+    users: dict
+    by_operands: dict
+    stored_channels: list
+    group_pairs: list
+    direct_coupling: tuple | list
+    base_group_count: int
+    bounded_pair_scope: bool
+    prefix_tile_support: bool
+    prefix_warps: int
+    value_offsets: dict
+    operand_offsets: dict
+    value_bands: tuple
+    partial_bands: tuple
+    compact_pack: bool
+    pack_padding: bool
+    padding_ends: list
+    static_groups: int
+    raw_buckets: list
+    prefix_buckets: list
+    raw_transpose: list
+    prefix_transpose: list
+    packed_parent_partials: dict
+    packed_right_partials: dict
+    pair_components: int
+    partial_count: int
+    cache_bytes: int
+    static_work_budget: int
+
+
+def plan_pair_workspace(
+    meta, right_pairs, geometry, steps, roots, leaf_members, group_pairs, direct_group_pair, direct_coupling,
+    *, partial_count, shared_prefixes, full_channel_tiles, bounded_contract, large_workload, limit_pair_emission,
+    static_group_limit, static_work_budget,
+):
+    """Lay out staged pair values, their adjoints, and their launch ranges."""
+    order, channel_tile, contract_tile = geometry.order, geometry.channel_tile, geometry.contract_tile
+    threads, owner_channels, tiles = geometry.threads, geometry.owner_channels, geometry.tiles
+    element_size = meta.get("element_size", 4)
+    jet_bytes = element_size << max(0, order - 1)
+    adjoint_fields = (1 + (order == 3)) if order else 0
     smem_per_sm = meta.get("shared_memory_per_multiprocessor", 98304)
 
     def shared_residency(workspace_bytes):
         return smem_per_sm // (workspace_bytes + SHARED_RESERVE)
 
-    full_inputs = tuple(sorted(raw_widths))
-    pair_by_input = {meta["input_dim"] + pair.offset: index for index, pair in enumerate(right_pairs)}
-    packed_inputs = set(pair_by_input)
-    group_inputs, group_packed_inputs = [], []
-    for first, end in groups:
-        bases, scalars = set(), set()
-        for operation, item, _, _, fused_root in steps[first:end]:
-            if operation in (0, 3):
-                _, left, right, _, _ = nodes[item]
-                bases.add(right)
-                if left < 0:
-                    bases.add(~left)
-            if operation in (1, 3):
-                root = roots[item if operation == 1 else fused_root]
-                if root[0] < 0:
-                    bases.add(~root[0])
-                scalars.update(scalar_factors[root[5]:root[6]])
-        group_inputs.append(tuple(sorted((bases - packed_inputs) | scalars)))
-        group_packed_inputs.append(bases & packed_inputs)
-
-    def scope_planes(raw):
-        dimensions = sum(raw_widths[base] for base in raw)
-        return input_fields * dimensions + output_attr_fields
-
-    compact_inputs = full_inputs
-    if order and meta["use_reduced_cg"] and not right_pairs:
-        reachable = tuple(sorted(set().union(*group_inputs)))
-        dimensions = sum(raw_widths[base] for base in reachable)
-        if 0 < 2 * dimensions <= meta["input_dim"]:
-            compact_inputs = reachable
-    # Channel-window masks address the original input components.
-    workspace_planes = planes if channel_windows else max(map(scope_planes, group_inputs), default=planes)
-    single_warp_residency = 0
-    paired_geometry = False
-    warp_owners = 2
-    attribute_owners = 2
-
-    def dense_attribute_bytes(block_threads):
-        lanes = block_threads if warp_owners == attribute_owners else (channel_tile - 1) * attribute_owners + warp_owners
-        return attribute_planes * lanes * element_size
-
-    if private_input_adjoint:
-        block_rows = (2, 1) if projection is not None or active_inputs == input_capacity else (4, 2, 1)
-        if expanded_windows or (retained_projection and projected_windows):
-            row_bytes = planes * plane_bytes
-            if active_inputs < input_capacity and row_bytes <= band_budget < 2 * row_bytes:
-                block_rows = (1, 2)
-            if active_inputs == input_capacity and channel_tile == 32:
-                can_share_inputs = (expanded_windows and projected_windows and not inline_projection
-                                    and owner_channels % channel_tile == 0
-                                    and all(width == owner_channels for width in group_limits))
-                paired_bytes = ((input_fields * meta["input_dim"] + 2 * output_attr_fields) * plane_bytes
-                                if can_share_inputs else 0)
-                raw_words = adjoint_fields * words_per_element * meta["input_dim"]
-                block_limit = shared_memory_budget(meta)
-                minimum_pair_bytes = (paired_bytes - 2 * (channel_tile - 1) * attribute_planes * element_size
-                                      if raw_words >= 256 else paired_bytes)
-                can_partition = (paired_bytes > 0 and minimum_pair_bytes <= block_limit
-                                 and can_share_work
-                                 and all(root[2] == owner_channels for root in roots)
-                                 and sum(raw_widths.values()) == meta["input_dim"]
-                                 and set().union(*group_inputs) == set(full_inputs))
-                # Warp owners use the same input rows even when two independent
-                # rows would exceed the CTA limit.
-                rows, single_warp_residency, paired_geometry = cg_emit.projected_atom_rows(
-                    row_bytes, 2 * meta["num_elements"] * plane_bytes, shared_limit, smem_per_sm,
-                    meta.get("regs_per_multiprocessor", 64 * 1024), paired_bytes if can_partition else 0,
-                )
-                if paired_geometry:
-                    if raw_words >= 256:
-                        raw_bytes = input_fields * meta["input_dim"] * plane_bytes
-                        output_bytes = (output_attr_fields - attribute_planes) * plane_bytes
-                        warp_owners, paired_bytes, attribute_owners = cg_emit.shared_tile_owners(
-                            raw_bytes, output_bytes, attribute_planes * element_size, channel_tile,
-                            block_limit, smem_per_sm,
-                            meta.get("regs_per_multiprocessor", 64 * 1024),
-                            meta.get("max_threads_per_multiprocessor", 2048), len(work),
-                        )
-                        rows = warp_owners
-                    shared_limit = max(shared_limit, paired_bytes)
-                if rows == 1 and expanded_windows and wide_masks and not inline_projection:
-                    rows = 2
-                    single_warp_residency = 0
-                if rows != 2:
-                    block_rows = rows, *block_rows
-    else:
-        block_rows = min(scope_cap, tiles), 1
-    if cooperate_bands:
-        block_rows = (64 // channel_tile, *block_rows)
-
-    def scope_bytes(count, block_threads):
-        input_threads = channel_tile if paired_geometry else block_threads
-        live = (count - output_attr_fields) * input_threads + (output_attr_fields - attribute_planes) * block_threads
-        return live * element_size + dense_attribute_bytes(block_threads)
-
-    for rows_per_block in block_rows:
-        threads = channel_tile * rows_per_block
-        if scope_bytes(workspace_planes, threads) <= shared_limit:
-            break
-    else:
-        return None
-
-    full_scope_fits = scope_bytes(planes, threads) <= shared_limit
-    compact_scope_fits = scope_planes(compact_inputs) * threads * element_size <= shared_limit
-    # A short walk can reuse one input load and one output store across all roots.
-    # Keep the same instruction budget as an inlined register group.
-    walk_work = sum(work)
-    linear_work = sum(roots[item][4] for operation, item, *_ in steps if operation == 1)
-    scope_work = walk_work + linear_work
-    projection_work = sum(map(len, projection)) if warp_projection else 0
-    walk_limit = max(group_limits, default=0)
-    uniform_prefix = all(op != 0 or limit == walk_limit for op, _, limit, *_ in steps)
-    static_work_limit = 2 * TERMS_PER_SLICE
-    ragged_register_scope = (element_size == 4 and meta["use_reduced_cg"] and sparse_channels
-                             and not (raw_weights or right_pairs) and projection is None)
-    short_ragged_walk = ragged_register_scope and not uniform_prefix and scope_work <= REGISTER_GROUP_WORK
-    ragged_register_walk = (order == 1 and ragged_register_scope
-                            and (short_ragged_walk or REGISTER_GROUP_WORK < scope_work <= static_work_limit))
-    mixed_prefix |= ragged_register_walk or (order == 3 and short_ragged_walk)
-    # Keep the short angular prefix bounded when the weight projection raises the work.
-    prune_prefix = ragged_register_walk or (warp_projection and
-                                            scope_work <= REGISTER_GROUP_WORK < scope_work + projection_work)
-    long_weight_scope = raw_weights and (scope_work > REGISTER_GROUP_WORK or prune_prefix)
-    load_weights_on_use = inline_projection and long_weight_scope
-    work_budget = REGISTER_GROUP_WORK
-    use_spine_budget = False
-    if long_weight_scope or regular_first:
-        # Budget the complete window, including the emitted adjoint couplings.
-        work_budget = PROJECTED_REVERSE_GROUP_WORK if order else PROJECTED_VALUE_GROUP_WORK
-    elif (order in (1, 2) and not right_pairs and projection is None
-          and REGISTER_GROUP_WORK < scope_work <= static_work_limit
-          and (ragged_register_walk or all(width == meta["channels"] for width in
-                                            (*meta["input_channels"], *meta["output_channels"])))):
-        # A single warp-sized channel tile keeps both value and adjoint on the live CG spine.
-        attribute_planes = adjoint_fields * meta["num_elements"]
-        spine_planes = planes - attribute_planes
-        use_spine_budget = (attribute_planes > spine_planes
-                            and scope_work <= PROJECTED_REVERSE_GROUP_WORK)
-        scalar_fields = (spine_planes if use_spine_budget else planes) + 2 * primal_fields * count
-        register_words = words_per_element * scalar_fields + 32
-        register_file = meta.get("regs_per_multiprocessor", 64 * 1024)
-        # Leave headroom for spill-sensitive private second-reverse directions.
-        target_warps = 16 if order == 2 and not use_spine_budget else TARGET_WARPS
-        minimum_warps = target_warps // words_per_element
-        if register_words <= 255 and register_words * minimum_warps * 32 <= register_file:
-            work_budget = static_work_limit
-    if (order == 3 and element_size == 4 and not meta["use_reduced_cg"]
-            and projection is not None and not (raw_weights or right_pairs)):
-        registers = meta.get("regs_per_multiprocessor", 64 * 1024)
-        if (planes + 2 * count) * (16 * 32) <= registers:
-            work_budget = max(work_budget, 2 * REGISTER_GROUP_WORK)
-    small_walk = (bool(groups) and (full_scope_fits or compact_scope_fits) and not (right_pairs or channel_windows)
-                  and (uniform_prefix or mixed_prefix)
-                  and scope_work <= work_budget)
-    compact_scope = small_walk and compact_inputs != full_inputs
-    split_step = 0
-    # A split can retire more jets when they dominate the resident register budget.
-    long_adjoint_window = regular_first and not inline_projection and 2 * count > planes
-    if small_walk and (ragged_register_walk or long_adjoint_window) and not compact_scope and len(groups) > 1:
-        prefix_work = list(accumulate(work))[:-1]
-        selected = min(range(len(prefix_work)), key=lambda i: abs(2 * prefix_work[i] - walk_work))
-        split_step = groups[selected][1] - groups[0][0]
-    gradient_bytes = meta["num_elements"] * meta["weight_numel"] * element_size
-    # Preserve half the registers for the live contraction when the row is already complete.
-    register_words = meta.get("regs_per_multiprocessor", 64 * 1024) // (2 * max(16, TARGET_WARPS) * 32)
-    uniform_input = active_inputs == input_capacity
-    complete_short_row = (small_walk and not raw_weights and scope_work <= REGISTER_GROUP_WORK
-                          and (uniform_input or short_ragged_walk)
-                          and scope_planes(compact_inputs) <= register_words)
-    short_reverse = ((compact_scope or complete_short_row) and order == 1 and projection is None
-                     and gradient_bytes <= 32 * 1024)
-    if short_reverse and scope_planes(compact_inputs) * (2 * channel_tile) * element_size <= shared_limit:
-        threads = 2 * channel_tile
-    if raw_weights and not small_walk:
-        return None
-    if small_walk:
-        groups = [(groups[0][0], groups[-1][1])]
-        group_inputs = [compact_inputs]
-        group_limits = [walk_limit]
-        work = [walk_work]
-        if compact_scope:
-            planes = scope_planes(compact_inputs)
-        if use_spine_budget and order == 2 and not compact_scope:
-            wider = 2 * threads
-            attribute_bytes = attribute_planes * wider * element_size
-            blocks = TARGET_WARPS * 32 // wider
-            if 2 <= blocks <= shared_residency(attribute_bytes) and attribute_bytes <= shared_limit:
-                threads = wider
-    full_ctas = shared_residency(scope_bytes(planes, threads))
-    output_channels = meta["channels"]
-    full_channel_tiles = (output_channels % channel_tile == 0
-                          and all(width == output_channels for width in group_limits)
-                          and all(pair.limit == output_channels for pair in right_pairs))
-    static_group_limit = 1024
-    static_work_budget = 4 * static_group_limit
-    limit_pair_emission = (
-        not shared_prefixes
-        and sum(len(pair.block["coefficients"]) for pair in right_pairs) > static_work_budget
-    )
-    target_ctas = 12 if sparse_channels else 8
-    if shared_prefixes and (full_channel_tiles or not order):
-        registers_per_sm = meta.get("regs_per_multiprocessor", 64 * 1024)
-        target_ctas = max(1, registers_per_sm // (128 * threads))
-        # Look for more parallelism when the full primal tile already meets the
-        # conservative register budget. Tiles that already require compact input keep that budget.
-        if not order and full_ctas >= target_ctas:
-            target_ctas = max(1, registers_per_sm // (64 * threads))
-
-    def ctas(raw):
-        used = scope_bytes(scope_planes(raw), threads)
-        return shared_residency(used) if used <= shared_limit else 0
-
-    buckets = defaultdict(list)
-    for index, bases in enumerate(group_inputs):
-        smaller_scope = (not (register_input_adjoint or channel_windows)
-                         and ctas(bases) > full_ctas and full_ctas < target_ctas)
-        key = bases if compact_scope or smaller_scope or not full_scope_fits else full_inputs
-        buckets[key].append(index)
-
-    merged = {}
-    for raw, entries in sorted(buckets.items(), key=lambda entry: (-sum(work[i] for i in entry[1]), entry[0])):
-        best = None
-        for other, existing in merged.items():
-            union = tuple(sorted(set(other) | set(raw)))
-            resident = ctas(union)
-            left, right = ctas(raw), ctas(other)
-            if resident < min(left, right) or resident * 4 < max(left, right) * 3:
-                continue
-            score = (resident, -len(union), sum(work[i] for i in existing))
-            if best is None or score > best[0]:
-                best = score, other, union
-        if best is None:
-            merged.setdefault(raw, []).extend(entries)
-        else:
-            _, other, union = best
-            previous = merged.pop(other)
-            merged.setdefault(union, []).extend(previous + entries)
-    if sorted(index for records in merged.values() for index in records) != list(range(len(groups))):
-        raise RuntimeError("CG cohort partition must retain every complete walk")
-    buckets = merged
-    # Keep dx live across groups when their input scopes overlap and a complete
-    # first-reverse tile fits. Small grids can still split the walks at launch.
-    first_owner = (order == 1 and full_channel_tiles and full_scope_fits
-                   and not (right_pairs or global_workspace)
-                   and sum(raw_widths[base] for scope in buckets for base in scope) > meta["input_dim"])
-    if first_owner:
-        buckets = {full_inputs: list(range(len(groups)))}
-
-    new_steps, new_groups, new_work, new_limits, merged_buckets = [], [], [], [], {}
-    widths = {base: right_pairs[index].block["shape"][0] for base, index in pair_by_input.items()}
-    for bases, records in buckets.items():
-        width = sum(raw_widths[base] for base in bases)
-        merge_budget = 256 if not shared_prefixes and width <= output_dim else 512
-        remaining = {group: group_packed_inputs[group] for group in records}
-        record_order = sorted(records, key=lambda i: (-work[i], i))
-        merged_buckets[bases] = entries = []
-        for first in record_order:
-            if first not in remaining:
-                continue
-            family, pair_support, total = [first], remaining.pop(first), work[first]
-            while pair_support and remaining and len(family) < 8:
-                options = []
-                for next_id, next_pairs in remaining.items():
-                    common = sum(widths[q] for q in pair_support & next_pairs)
-                    extra = sum(widths[q] for q in next_pairs - pair_support)
-                    if common and total + work[next_id] <= merge_budget and extra <= max(4, common):
-                        options.append((common, -extra, -work[next_id], -next_id))
-                if not options:
-                    break
-                member = -max(options)[-1]
-                family.append(member)
-                pair_support.update(remaining.pop(member))
-                total += work[member]
-            begin = len(new_steps)
-            for member in family:
-                a, b = groups[member]
-                delta = len(new_steps) - a
-                new_steps.extend((op, item, limit, advance + (delta if op == 0 else 0), root)
-                                 for op, item, limit, advance, root in steps[a:b])
-            entries.append(len(new_groups))
-            new_groups.append((begin, len(new_steps)))
-            new_work.append(total)
-            new_limits.append(max(group_limits[member] for member in family))
-    steps, groups, work, group_limits, buckets = new_steps, new_groups, new_work, new_limits, merged_buckets
-
-    contract_tile = channel_tile
-    split_pair_tile = threads == 2 * channel_tile if shared_prefixes else order == 3 and bool(right_pairs)
-    if (order >= 2 and split_pair_tile and len(set(group_limits)) > 1
-            and 4 * issued_lanes(channel_tile // 2) <= 3 * issued_lanes(channel_tile)):
-        contract_tile = channel_tile // 2
-    walk = {"CG_STEPS": steps, "CG_GROUPS": groups}
-    tables = [(kind, name, walk.get(name, values)) for kind, name, values in tables]
-    families = tuple(right_leaf_families(tables, left_sources))
-    pair_widths = [pair.block["shape"][0] for pair in right_pairs]
-    references = pair_use_schedule(tables, families, pair_by_input, pair_widths) if right_pairs else [()] * len(steps)
-    cohorts, cuts, ordered_groups, ordered_limits, input_map = [], [], [], [], []
-    group_pairs, pair_events, peak_pair_slots, partial_count = [], [], 0, 0
-    complete_leaves = order == 3 and limit_pair_emission
-    direct_coupling = [[-1, -1, -1, -1] for _ in nodes] if shared_prefixes or complete_leaves else []
-    register_direct = []
-    sm_count = meta.get("multiprocessor_count", 0)
-    dominant_work = dominant_partitions = dominant_slices = dominant_ctas = 0
-    dominant_cohort = 0
-    exact_pair_support = not full_channel_tiles and (
-        (order == 3 and limit_pair_emission) or (order == 2 and shared_prefixes)
-    )
-    # Dynamic prefixes skip an inactive work item at tile granularity.
-    # Trim pair staging only where a consumer cannot cross that boundary.
-    staged_pair_support = (order == 3 and shared_prefixes and not full_channel_tiles
-                           and all(step[2] % contract_tile == 0 for step in steps)
-                           and all(root[2] % contract_tile == 0 for root in roots))
-    track_pair_support = exact_pair_support or staged_pair_support
-    narrower_pair_support = False
-    for bases, records in buckets.items():
-        input_begin = len(input_map)
-        mapping = {}
-        for base in bases:
-            mapping[base] = len(input_map) - input_begin
-            input_map.extend(range(base, base + raw_widths[base]))
-        input_count = len(input_map) - input_begin
-        first_group = len(ordered_groups)
-        for index in records:
-            begin, end = groups[index]
-            pair_begin = len(pair_events)
-            uses = defaultdict(list)
-            for accesses in references[begin:end]:
-                for ref in accesses:
-                    uses[ref.pair].append(ref)
-            events, local_pairs = [], {}
-            pair_slots = 0
-            for pair_id, start, stop, width, slot in place_pair_lifetimes(uses, pair_widths):
-                local_pairs[pair_id] = slot
-                pair_slots = max(pair_slots, slot + width)
-                entry = len(group_pairs)
-                refs = uses[pair_id]
-                support = max(ref.lanes for ref in refs) if track_pair_support else group_limits[index]
-                narrower_pair_support |= support < group_limits[index]
-                group_pairs.append((pair_id, count + slot, partial_count, support))
-                mode = packed_pair_mode(refs, support, 4 if shared_prefixes else 2)
-                register_direct.append(mode)
-                if direct_coupling and (mode == 2 or (mode == 1 and shared_prefixes)):
-                    for ref in refs:
-                        addresses = direct_coupling[ref.node]
-                        addresses[ref.side] = right_pairs[pair_id].offset
-                        if mode == 2:
-                            addresses[2 + ref.side] = partial_count
-                partial_count += width
-                events.extend(((start, entry, 1), (stop, entry, 0)))
-            pair_events.extend(sorted(events, key=lambda e: (e[0], e[2])))
-            for operation, item, _, _, fused_root in steps[begin:end]:
-                if operation in (0, 3):
-                    value, left, right, width, rows = nodes[item]
-                    if left < 0:
-                        left_base = ~left
-                        if left_base in pair_by_input:
-                            left = count + local_pairs[pair_by_input[left_base]]
-                        else:
-                            left = ~mapping[left_base]
-                    if right in pair_by_input:
-                        pair_index = pair_by_input[right]
-                        right = ~(count + local_pairs[pair_index])
-                    else:
-                        right = mapping[right]
-                    nodes[item] = value, left, right, width, rows
-                if operation == 1 or operation == 3:
-                    root_id = item if operation == 1 else fused_root
-                    value, *info = roots[root_id]
-                    factor_first, factor_end = roots[root_id][5:7]
-                    scalar_factors[factor_first:factor_end] = [
-                        mapping[component] for component in scalar_factors[factor_first:factor_end]
-                    ]
-                    if value < 0:
-                        value_base = ~value
-                        if value_base in pair_by_input:
-                            value = count + local_pairs[pair_by_input[value_base]]
-                        else:
-                            value = ~mapping[value_base]
-                        roots[root_id] = (value, *info)
-            ordered_groups.append((*groups[index], pair_begin, len(pair_events)))
-            peak_pair_slots = max(peak_pair_slots, pair_slots)
-        first = first_group
-        local_work = [work[index] for index in records]
-        local_limits = [group_limits[index] for index in records]
-        slices_needed = 1 if first_owner else max(1, (sum(local_work) + 3071) // 3072)
-        max_slices = 64 if shared_prefixes else 36
-        if shared_prefixes and sm_count and slices_needed > sm_count:
-            max_slices = max(max_slices, min(slices_needed, 2 * sm_count))
-        max_slices = min(max_slices, len(records))
-        channel_tiles = (max(local_limits) + contract_tile - 1) // contract_tile
-        cohort_work = sum(w * limit for w, limit in zip(local_work, local_limits, strict=True))
-        if cohort_work > dominant_work:
-            dominant_work = cohort_work
-            dominant_cohort = len(cohorts)
-            dominant_partitions = channel_tiles * max_slices
-            dominant_slices = slices_needed
-            dominant_ctas = ctas(bases)
-        if fill_staged_grid:
-            max_slices = min(len(records), max(max_slices, 2 * sm_count))
-        shared = scope_bytes(scope_planes(bases), threads)
-        cohorts.append((len(cuts), max_slices, slices_needed,
-                        channel_tiles, shared, input_begin, input_count))
-        cuts.extend(first + cut for cut in balanced_cuts(local_work, max_slices))
-        ordered_limits.extend(local_limits)
-    large_workload = shared_prefixes and 0 < sm_count < dominant_slices
-    tables = [(kind, name, ordered_groups if name == "CG_GROUPS" else values)
-              for kind, name, values in tables]
-    pair_indices_fit = all(max(pair.block["shape"]) <= 65536 for pair in right_pairs)
-    tables, compact_edges, has_hot, has_cold = pack_edge_tables(tables, pair_indices_fit, element_size)
-    bounded_contract = (shared_prefixes and dominant_slices > 64 and dominant_ctas >= target_ctas
-                        and (full_channel_tiles or order == 3)
-                        and (not has_cold or (order == 3 and large_workload)))
-    compact_coefficients = bounded_contract or large_workload
-    nodes = next(values for _, name, values in tables if name == "CG_NODES")
-    leaf_members, leaf_slots = merge_right_leaf_families(tables, count + peak_pair_slots, left_sources, families=families)
-    rebalance_pairs = order == 3 and exact_pair_support
-    exact_pair_support |= staged_pair_support and narrower_pair_support
-    choose_owners = (order == 3 and not global_workspace
-                     and (shared_prefixes and exact_pair_support
-                          or right_pairs and not full_channel_tiles and len(cohorts) > 1))
-    if rebalance_pairs or choose_owners:
-        row_offsets = next(values for _, name, values in tables if name == "CG_ROWS")
-        issued = [amount for amount, _ in planned_group_work(
-            ordered_groups, ordered_limits, steps, nodes, roots, row_offsets, leaf_members,
-        )]
-    if rebalance_pairs:
-        rebalance_issued_work(cuts, cohorts, issued)
-    direct_coupling = [tuple(offsets) for offsets in direct_coupling]
-    if shared_prefixes:
-        direct_group_pair = register_direct
-    elif complete_leaves:
-        direct_group_pair = [mode if mode == 2 else 0 for mode in register_direct]
-    else:
-        direct_group_pair = []
-    cached_scalar, max_repeats = -1, 0
-    used_scalars = set(scalar_factors)
-    if not right_pairs and len(cohorts) == 1 and len(used_scalars) == 1:
-        cached_scalar = next(iter(used_scalars))
-        max_repeats = max((root[6] - root[5] for root in roots), default=0)
-        power_bytes = max_repeats * threads * jet_bytes
-        if cohorts[0][4] + power_bytes > smem_per_sm // 10:
-            max_repeats = 0
-        if max_repeats > 1:
-            row = cohorts[0]
-            cohorts[0] = (*row[:4], row[4] + power_bytes, *row[5:])
-            for i, root in enumerate(roots):
-                repeat = root[6] - root[5]
-                if repeat > 1:
-                    roots[i] = (*root[:5], ~cached_scalar, repeat, root[7])
-        else:
-            max_repeats = 0
-    packed_steps = [None] * len(steps)
-    for first, end, event, event_end in ordered_groups:
-        for i in range(first, end):
-            while event < event_end and pair_events[event][0] <= i:
-                event += 1
-            operation, index, limit, advance, root = steps[i]
-            target = advance if operation == 0 else root
-            packed_steps[i] = ((limit << 3) | operation, index, target, event)
-    tables = [(kind, name, packed_steps if name == "CG_STEPS" else values) for kind, name, values in tables]
-    compact_couplings = all(-32768 <= component < 32768 for node in nodes for component in node[:4])
-    pairs, pair_rows, pair_edges = [], [], []
-    pair_grad_rows, pair_grad_edges, pair_users = [], [], []
     users = defaultdict(list)
     for index, _, offset, limit in group_pairs:
         users[index].append((offset, limit))
@@ -4339,6 +3781,27 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
                            for l, r, dl, dr in direct_coupling]
     operand_offsets = {meta["input_dim"] + offset: meta["input_dim"] + new
                        for offset, new in value_offsets.items()}
+
+    return PairWorkspace(
+        users=users, by_operands=by_operands, stored_channels=stored_channels, group_pairs=group_pairs,
+        direct_coupling=direct_coupling, base_group_count=base_group_count, bounded_pair_scope=bounded_pair_scope,
+        prefix_tile_support=prefix_tile_support, prefix_warps=prefix_warps, value_offsets=value_offsets,
+        operand_offsets=operand_offsets, value_bands=value_bands, partial_bands=partial_bands,
+        compact_pack=compact_pack, pack_padding=pack_padding, padding_ends=padding_ends, static_groups=static_groups,
+        raw_buckets=raw_buckets, prefix_buckets=prefix_buckets, raw_transpose=raw_transpose,
+        prefix_transpose=prefix_transpose, packed_parent_partials=packed_parent_partials,
+        packed_right_partials=packed_right_partials, pair_components=pair_components,
+        partial_count=partial_count, cache_bytes=cache_bytes, static_work_budget=static_work_budget,
+    )
+
+
+def build_pair_tables(right_pairs, workspace, *, compact_coefficients):
+    """Build sparse coupling tables from the selected pair workspace."""
+    users, by_operands = workspace.users, workspace.by_operands
+    value_offsets, operand_offsets = workspace.value_offsets, workspace.operand_offsets
+    static_groups = workspace.static_groups
+    pairs, pair_rows, pair_edges = [], [], []
+    pair_grad_rows, pair_grad_edges, pair_users = [], [], []
     coefficient_blocks = {}
     for index, pair in enumerate(right_pairs):
         repeated = pair.left == pair.right
@@ -4383,304 +3846,632 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
         (sum(len(right_pairs[i].block["coefficients"]) for i in group) for group in static_raw_groups),
         default=0,
     )
-    full_pack_support = (all(p[5] == meta["channels"] for p in pairs)
-                         and all(width == meta["channels"] for _, width in pair_users))
-    # The streaming loads cover full physical owner tiles.
-    stream_packed = element_size == 4 and full_pack_support and meta["channels"] % channel_tile == 0
-    packed_load = ("__ldcs" if stream_packed else "__ldg") if element_size == 4 else "load_packed"
-    covered = 0
-    if len(cohorts) == 1 and cohorts[0][1] == 1:
-        covered = min(owner_channels, cohorts[0][3] * contract_tile)
-    compact_input = any(c[-1] != meta["input_dim"] for c in cohorts)
-    cohort_threshold = 4 if full_pack_support else 3
-    parallel_cohorts = not global_workspace and (not shared_prefixes or len(cohorts) >= cohort_threshold)
-    constants = dict(
-        **({"PARALLEL_CONTRACT": 1} if parallel_cohorts else {}),
-        HAS_DIRECT_INPUT=int(any(direct_group_pair)),
-        **({"SCALAR_REPEATS": max_repeats, "CACHED_SCALAR_INPUT": cached_scalar} if max_repeats else {}),
-        DERIVATIVE_ORDER=order, RAW_INPUT_FIELDS=primal_fields, RAW_ADJOINT_FIELDS=adjoint_fields,
-        THREADS=threads, CHANNEL_TILE=contract_tile, CHANNELS=owner_channels,
-        **({"WEIGHT_CHANNELS": weight_channels} if owner_channels != weight_channels else {}),
-        INPUT_COMPONENTS=meta["input_dim"], OUTPUT_COMPONENTS=output_dim, NUM_ELEMENTS=meta["num_elements"],
-        INPUT_SIZE=meta["input_size"], OUTPUT_SIZE=meta["output_dim"],
-        WEIGHT_SIZE=len(projection) * meta["channels"] if projection is not None and not inline_projection else meta["weight_numel"],
-        SHARED_BYTES=0, COHORT_COUNT=len(cohorts),
-        # Raw gradients are fully written only when no staged pair adds to them.
-        COMPLETE_INPUT=int(covered > 0 and not compact_input and not pairs and covered >= max(meta["input_channels"], default=0)),
-        COMPLETE_OUTPUT=int(covered > 0 and covered >= max(meta["output_channels"], default=0)),
-        HAS_HOT_EDGES=int(has_hot), HAS_COLD_EDGES=int(has_cold),
-        COMPACT_INPUT=int(compact_input),
-        RAGGED=int(any(x < meta["channels"] for x in (limits.values() if isinstance(limits, dict) else limits))), LIVE_COMPONENTS=max(1, count + peak_pair_slots + leaf_slots),
-        HAS_LEAF_FAMILIES=int(bool(leaf_members)),
-        PAIR_COUNT=len(pairs), PAIR_GROUP_COUNT=len(pair_groups), BASE_PAIR_GROUPS=base_group_count,
-        PAIR_COMPONENTS=pair_components, PAIR_PARTIALS=partial_count,
-        VALUE_TILE_ROWS=value_bands[-1] if value_bands else 0,
-        PARTIAL_TILE_ROWS=partial_bands[-1] if partial_bands else 0,
-        STATIC_PAIR_GROUPS=static_groups,
-        MAX_PREFIX_INPUT=max((item[2] for item in (*prefix_buckets, *raw_buckets)), default=1),
-        PREFIX_TILE_SUPPORT=int(prefix_tile_support),
-        PREFIX_COMPACT_PACK=int(compact_pack),
-        PREFIX_PACK_PADDING=int(pack_padding),
-        PREFIX_WARPS=prefix_warps,
-        PACK_WARPS=4,
-        PREFIX_FULL_SUPPORT=int(full_pack_support),
-        PAIR_THREADS=32 if owner_channels <= channel_tile else 64,
-        MAX_PAIR_INPUT=max((pair[6] + (pair[7] if pair[1] != pair[2] else 0) for pair in pairs), default=1),
-        MAX_PAIR_SIZE=max((pair[3] for pair in pairs), default=1),
-        HAS_PROJECTION=int(projection is not None and not inline_projection),
-    )
-    use_leaf_transpose = order > 0 and bool(leaf_members)
-    leaf_data = []
-    rendered_leaf_members = leaf_members or [(0, 0, 0, 0)]
-    if use_leaf_transpose:
-        constants["LEAF_CLOSE_TILE"] = 4
-        (rendered_leaf_members, seed_rows, seed_edges, tiles, left_rows, offsets,
-         close_edges) = leaf_transpose_tables(tables, leaf_members, constants["LEAF_CLOSE_TILE"])
-        leaf_data = [
-            ("LeafCloseTile", "CG_LEAF_CLOSE_TILES", tiles or [(0, 0)]),
-            ("LeafCloseRow", "CG_LEAF_CLOSE_LEFT", left_rows or [(0, 0)]),
-            ("int", "CG_LEAF_CLOSE_ROWS", offsets or [0]),
-            ("LeafCloseEdge", "CG_LEAF_CLOSE_EDGES", close_edges or [(0, "Element(0)")]),
-            ("int", "CG_LEAF_SEED_ROWS", seed_rows),
-            ("LeafSeedEdge", "CG_LEAF_SEED_EDGES", seed_edges),
-        ]
-    data = [("Component", name.upper(), component_layout(meta, name)) for name in ("input", "output")]
-    group_pair_fields = 4 if exact_pair_support else 3
-    group_pair_data = [entry[:group_pair_fields] for entry in group_pairs] or [(0,) * group_pair_fields]
-    owner_plan = None
-    if choose_owners:
-        owner_plan = plan_slice_owners(cuts, cohorts, [max(1, n) for n in issued], ordered_limits,
-                                       contract_tile, cache_bytes)
-    if owner_plan:
-        _, owner_offsets, owners, owner_groups = owner_plan
-        data.extend((("OwnerSlice", "CG_SLICE_OWNERS", owners), ("int", "CG_SLICE_GROUPS", owner_groups)))
-    else:
-        data.append(("int", "CUTS", cuts))
-    data.extend([("int", "LIMITS", ordered_limits), ("int", "INPUT_MAP", input_map), ("Pair", "CG_PAIRS", pairs or [(0,)*11]),
-                 ("PairUser", "CG_PAIR_USERS", pair_users or [(0,0)]),
-                 ("int", "CG_PREFIX_ADJOINTS", [packed_parent_partials.get(key, 0) for key in by_operands] or [0]),
-                 ("PairGroup", "CG_PAIR_GROUPS", pair_groups or [(0, 0, 0)]),
-                 ("int", "CG_PAIR_MEMBERS", pair_members or [0]),
-                 ("LeafMember", "CG_LEAF_MEMBERS", rendered_leaf_members), *leaf_data,
-                 ("int", "CG_PAIR_GRAD_ROWS", pair_grad_rows or [0]),
-                 ("Edge", "CG_PAIR_GRAD_EDGES", pair_grad_edges or [(0,0,"Element(0)")]),
-                 ("int", "CG_PAIR_EVENTS", [(pair << 1) | start for _, pair, start in pair_events] or [0]),
-                 ("DirectOffsets", "CG_DIRECT_COUPLING", direct_coupling or [(-1, -1, -1, -1)]),
-                 ("int", "CG_DIRECT_GROUP_PAIR", direct_group_pair or [0]),
-                 ("GroupPair", "CG_GROUP_PAIRS", group_pair_data),
-                 ("int", "CG_PAIR_ROWS", pair_rows or [0]),
-                 ("Edge", "CG_PAIR_EDGES", pair_edges or [(0,0,"Element(0)")]), *tables])
-    if packed_right_partials:
-        data.append(("int", "CG_RIGHT_PREFIX_ADJOINTS", [packed_right_partials.get(key, 0) for key in by_operands]))
-    data.append(("int", "CG_PAIR_VALUE_SUPPORT", stored_channels if pack_padding else [0]))
-    prefix_padding_setup = prefix_padding_store = ""
-    if not compact_pack and any(padding_ends):
-        data.append(("int", "CG_PAIR_PADDING_ENDS", padding_ends))
-        prefix_padding_setup = """    const int padding_end = !Raw && PREFIX_TILE_SUPPORT && blockIdx.x % channel_tiles == 0
-        ? CG_PAIR_PADDING_ENDS[first_group + blockIdx.y] : 0;
-"""
-        prefix_padding_store = """                // Tile zero owns the tail. All logical tiles stay disjoint.
-                for (int tile = channel_tiles; tile < padding_end; ++tile) {
-                    const PairOwner padding{atom, tile * 32 + lane, owner.linear + Index(tile) * 32};
-                    if (value_column_live(padding.channel, pair.offset))
-                        packed[pair_address(padding, pair.offset + c, PAIR_COMPONENTS)] = PackedJet{};
-                }
-"""
-    metadata = (["struct OwnerSlice { int channel, begin, end; };",
-                 "static constexpr int CG_OWNER_OFFSETS[] = {" + ", ".join(map(str, owner_offsets)) + "};"]
-                if owner_plan else [])
-    for kind, name, values in data:
-        values = tuple(values)
-        declaration = array(kind, name, values or ["{}"])
-        if bounded_contract and not large_workload and name in {"CG_PAIR_ROWS", "CG_PAIR_GRAD_ROWS"}:
-            declaration = f"__device__ const int {name}[] = {{{', '.join(map(str, values))}}};"
-        if name == "CG_HOT_EDGES" and not (private_input_adjoint and wide_masks):
-            declaration = declaration.replace("__device__ const Edge", "__constant__ Edge")
-        if private_input_adjoint and name in ("INPUT", "OUTPUT", "INPUT_MAP") and len(values) <= 64:
-            declaration = declaration.replace("__device__ const ", "__constant__ ", 1)
-        metadata.append(declaration)
-    weight_paths = projection if projection is not None else [((i, 1.),) for i in range(len(original))]
-    projection_source = weight_projection_kernel(meta, weight_paths, limits, channel_stride=projection_stride)
-    packed_register_walk = (order == 3 and meta["use_reduced_cg"] and right_pairs and not shared_prefixes
-                            and sum(work) * element_size <= static_work_budget * 4
-                            and (full_channel_tiles or not limit_pair_emission))
-    packed_step_limits = packed_register_walk and not full_channel_tiles
-    overlap_packed = packed_register_walk and full_channel_tiles and not limit_pair_emission and cache_bytes and sm_count
-    overlap_batches = shared_prefixes or exact_pair_support or overlap_packed
-    batch_stream, batch_values, batch_partial = (
-        ("batch_stream", "batch_values", "batch_partial") if overlap_batches else ("stream", "pair_values", "pair_partial")
-    )
-    def prefix_grid(tiles, compact):
-        return (f"(count * {compact} + 31) / 32" if compact else
-                f"PREFIX_TILE_SUPPORT ? count * {tiles} : prefix_blocks")
+    return (pairs, pair_rows, pair_edges, pair_grad_rows, pair_grad_edges,
+            pair_users, pair_members, pair_groups, static_raw_groups, raw_group_work)
 
-    def launch_pack(raw, buckets):
-        return "\n".join(
-            f"                pack_prefix_warps<{raw}, {compact}>"
-            f"<<<dim3({prefix_grid(tiles, compact)}, {size}), 32 * PACK_WARPS, {width} * 32 * sizeof(PackedJet), {batch_stream}>>>"
-            f"(xp, r_x, b_x, {batch_values}, count, {first}, {tiles});"
-            for first, size, width, tiles, compact in buckets
-        )
 
-    def pack_attributes(raw, buckets):
-        return "".join(
-            f"        C10_CUDA_CHECK(cudaFuncSetAttribute(pack_prefix_warps<{raw}, {compact}>, "
-            "cudaFuncAttributeMaxDynamicSharedMemorySize, shared));\n"
-            for compact in sorted({row[-1] for row in buckets} or {0})
-        )
+def group_cohort_inputs(
+    group_inputs, full_inputs, work, ctas, *, full_ctas, target_ctas, full_scope_fits, compact_scope, prefer_small_scope,
+):
+    """Coalesce input scopes while preserving every contraction group."""
+    buckets = defaultdict(list)
+    for index, bases in enumerate(group_inputs):
+        smaller_scope = (prefer_small_scope and ctas(bases) > full_ctas and full_ctas < target_ctas)
+        key = bases if compact_scope or smaller_scope or not full_scope_fits else full_inputs
+        buckets[key].append(index)
 
-    def launch_transpose(raw, buckets):
-        parts = []
-        for first, size, width, support, compact in buckets:
-            blocks = prefix_grid(support, compact)
-            if not compact:
-                blocks = f"({blocks})"
-            parts.append(
-                f"                    transpose_prefix_warps<{raw}, {compact}><<<dim3({blocks}, {size}), "
-                f"PREFIX_WARPS * 32, ({width} + MAX_PAIR_SIZE) * 32 * sizeof(PackedJet), {batch_stream}>>>"
-                f"(xp, r_x, b_x, {batch_values}, {batch_partial}, dxp, drxp, count, {first}, {support});"
-            )
-        return "\n".join(parts)
-
-    transpose_attributes = "\n".join(
-        f"    C10_CUDA_CHECK(cudaFuncSetAttribute(transpose_prefix_warps<{raw}, {compact}>, "
-        "cudaFuncAttributeMaxDynamicSharedMemorySize, (MAX_PREFIX_INPUT + MAX_PAIR_SIZE) * 32 * sizeof(PackedJet)));"
-        for raw, buckets in (("true", raw_transpose), ("false", prefix_transpose))
-        for compact in sorted({row[-1] for row in buckets})
-    )
-    prefix_grad_launch = launch_transpose("false", prefix_transpose)
-    raw_grad_launch = launch_transpose("true", raw_transpose)
-    contract_bounds = "" if shared_prefixes else "__launch_bounds__(THREADS, 384 / THREADS)"
-    if bounded_contract or (order == 3 and limit_pair_emission):
-        register_threads = meta.get("regs_per_multiprocessor", 64 * 1024) // 128
-        contract_bounds = f"__launch_bounds__(THREADS, {register_threads} / THREADS)"
-    elif large_workload and order == 1 and full_channel_tiles:
-        contract_bounds = f"__launch_bounds__(THREADS, {2 * TARGET_WARPS} * 32 / THREADS)"
-    known_storage_work = checked_lanes = 0
-    if direct_coupling and leaf_members:
-        row_offsets = next(values for _, name, values in tables if name == "CG_ROWS")
-        for operation, member, limit, _, _ in steps:
-            if operation != 4:
+    merged = {}
+    for raw, entries in sorted(buckets.items(), key=lambda entry: (-sum(work[i] for i in entry[1]), entry[0])):
+        best = None
+        for other, existing in merged.items():
+            union = tuple(sorted(set(other) | set(raw)))
+            resident = ctas(union)
+            left, right = ctas(raw), ctas(other)
+            if resident < min(left, right) or resident * 4 < max(left, right) * 3:
                 continue
-            checked_lanes += (limit + channel_tile - 1) // channel_tile * channel_tile
-            coupling = leaf_members[member][0]
-            _, left, right, width, row = nodes[coupling]
-            left_offset, right_offset, _, right_adjoint = direct_coupling[coupling]
-            if left >= 0 and right < 0 and left_offset < 0 and right_offset >= 0 and right_adjoint >= 0:
-                row = row if row >= 0 else ~row
-                known_storage_work += limit * (row_offsets[row + width] - row_offsets[row])
-    fixed_storage = known_storage_work > 6 * checked_lanes
-    fixed_template = "template<bool Constant, bool Cached>"
-    left_value = "cg.left >= 0 ? left_input.read(e.left) : ws.input(~left)"
-    right_value = "Cached ? right_input.read(c) : ws.input(cg.right + c)"
-    write_right = "direct.write_right) write_partial(direct.right_adjoint, c, grad);"
-    if fixed_storage:
-        fixed_template = "template<bool Constant, bool Cached, bool FixedOperands = false>"
-        left_value = f"FixedOperands ? ws.value.read(cg.left + e.left)\n                    : ({left_value})"
-        right_value = f"FixedOperands ? OperandView{{direct.right, 32}}.read(c)\n                : ({right_value})"
-        write_right = "FixedOperands || " + write_right
-    input_layout = tuple(component_layout(meta, "input"))
-    if compact_scope:
-        input_layout = tuple(input_layout[i] for i in input_map)
-    if packed_register_walk and not limit_pair_emission:
-        work_budget = max(work_budget, PROJECTED_VALUE_GROUP_WORK * 4 // element_size)
-    all_register_groups = (
-        (private_input_adjoint or (bounded_pair_scope or packed_register_walk) and not limit_pair_emission)
-        and sum(work) <= 18 * window_budget
+            score = (resident, -len(union), sum(work[i] for i in existing))
+            if best is None or score > best[0]:
+                best = score, other, union
+        if best is None:
+            merged.setdefault(raw, []).extend(entries)
+        else:
+            _, other, union = best
+            previous = merged.pop(other)
+            merged.setdefault(union, []).extend(previous + entries)
+    if sorted(index for records in merged.values() for index in records) != list(range(len(group_inputs))):
+        raise RuntimeError("CG cohort partition must retain every complete walk")
+    return merged
+
+
+class GroupedCGWalk(NamedTuple):
+    steps: list
+    groups: list
+    work: list
+    limits: list
+    buckets: dict
+
+
+def merge_pair_scopes(
+    steps, groups, group_limits, work, buckets, group_packed_inputs, raw_widths, pair_widths, *,
+    shared_prefixes, output_dim,
+):
+    """Merge scope walks that reuse the same packed input directions."""
+    new_steps, new_groups, new_work, new_limits, merged_buckets = [], [], [], [], {}
+    for bases, records in buckets.items():
+        width = sum(raw_widths[base] for base in bases)
+        merge_budget = 256 if not shared_prefixes and width <= output_dim else 512
+        remaining = {group: group_packed_inputs[group] for group in records}
+        record_order = sorted(records, key=lambda i: (-work[i], i))
+        merged_buckets[bases] = entries = []
+        for first in record_order:
+            if first not in remaining:
+                continue
+            family, pair_support, total = [first], remaining.pop(first), work[first]
+            while pair_support and remaining and len(family) < 8:
+                options = []
+                for next_id, next_pairs in remaining.items():
+                    common = sum(pair_widths[q] for q in pair_support & next_pairs)
+                    extra = sum(pair_widths[q] for q in next_pairs - pair_support)
+                    if common and total + work[next_id] <= merge_budget and extra <= max(4, common):
+                        options.append((common, -extra, -work[next_id], -next_id))
+                if not options:
+                    break
+                member = -max(options)[-1]
+                family.append(member)
+                pair_support.update(remaining.pop(member))
+                total += work[member]
+            begin = len(new_steps)
+            for member in family:
+                a, b = groups[member]
+                delta = len(new_steps) - a
+                new_steps.extend((op, item, limit, advance + (delta if op == 0 else 0), root)
+                                 for op, item, limit, advance, root in steps[a:b])
+            entries.append(len(new_groups))
+            new_groups.append((begin, len(new_steps)))
+            new_work.append(total)
+            new_limits.append(max(group_limits[member] for member in family))
+    return GroupedCGWalk(new_steps, new_groups, new_work, new_limits, merged_buckets)
+
+
+@dataclass(frozen=True)
+class CGCohortPlan:
+    tables: list
+    nodes: list
+    cohorts: list
+    cuts: list
+    ordered_groups: list
+    ordered_limits: list
+    input_map: list
+    group_pairs: list
+    pair_events: list
+    peak_pair_slots: int
+    partial_count: int
+    direct_coupling: list
+    direct_group_pair: list
+    register_direct: list
+    dominant_work: int
+    dominant_partitions: int
+    dominant_cohort: int
+    exact_pair_support: bool
+    large_workload: bool
+    compact_edges: bool
+    has_hot: bool
+    has_cold: bool
+    bounded_contract: bool
+    compact_coefficients: bool
+    leaf_members: list
+    leaf_slots: int
+    choose_owners: bool
+    issued: tuple | list
+
+
+def schedule_cg_cohorts(
+    walk, tables, arrays, right_pairs, pair_by_input, left_sources, raw_widths, ctas, scope_bytes, *,
+    count, order, contract_tile, target_ctas, element_size, shared_prefixes, limit_pair_emission, full_channel_tiles,
+    first_owner, fill_staged_grid, global_workspace, sm_count,
+):
+    """Assign input residency, pair lifetimes, and launch cuts to the CG cohorts."""
+    steps, groups, work, group_limits, buckets = walk
+    schedule_tables = {"CG_STEPS": steps, "CG_GROUPS": groups}
+    tables = [(kind, name, schedule_tables.get(name, values)) for kind, name, values in tables]
+    nodes, roots, scalar_factors = arrays["CG_NODES"], arrays["CG_ROOTS"], arrays["CG_SCALAR_FACTORS"]
+    families = tuple(right_leaf_families(tables, left_sources))
+    pair_widths = [pair.block["shape"][0] for pair in right_pairs]
+    references = pair_use_schedule(tables, families, pair_by_input, pair_widths) if right_pairs else [()] * len(steps)
+    cohorts, cuts, ordered_groups, ordered_limits, input_map = [], [], [], [], []
+    group_pairs, pair_events, peak_pair_slots, partial_count = [], [], 0, 0
+    complete_leaves = order == 3 and limit_pair_emission
+    direct_coupling = [[-1, -1, -1, -1] for _ in nodes] if shared_prefixes or complete_leaves else []
+    register_direct = []
+    dominant_work = dominant_partitions = dominant_slices = dominant_ctas = 0
+    dominant_cohort = 0
+    exact_pair_support = not full_channel_tiles and (
+        (order == 3 and limit_pair_emission) or (order == 2 and shared_prefixes)
     )
-    if expanded_windows:
-        work_budget = max(work_budget, window_budget)
+    # Dynamic prefixes skip an inactive work item at tile granularity.
+    # Trim pair staging only where a consumer cannot cross that boundary.
+    staged_pair_support = (order == 3 and shared_prefixes and not full_channel_tiles
+                           and all(step[2] % contract_tile == 0 for step in steps)
+                           and all(root[2] % contract_tile == 0 for root in roots))
+    track_pair_support = exact_pair_support or staged_pair_support
+    narrower_pair_support = False
+    for bases, records in buckets.items():
+        input_begin = len(input_map)
+        mapping = {}
+        for base in bases:
+            mapping[base] = len(input_map) - input_begin
+            input_map.extend(range(base, base + raw_widths[base]))
+        input_count = len(input_map) - input_begin
+        first_group = len(ordered_groups)
+        for index in records:
+            begin, end = groups[index]
+            pair_begin = len(pair_events)
+            uses = defaultdict(list)
+            for accesses in references[begin:end]:
+                for ref in accesses:
+                    uses[ref.pair].append(ref)
+            events, local_pairs = [], {}
+            pair_slots = 0
+            for pair_id, start, stop, width, slot in place_pair_lifetimes(uses, pair_widths):
+                local_pairs[pair_id] = slot
+                pair_slots = max(pair_slots, slot + width)
+                entry = len(group_pairs)
+                refs = uses[pair_id]
+                support = max(ref.lanes for ref in refs) if track_pair_support else group_limits[index]
+                narrower_pair_support |= support < group_limits[index]
+                group_pairs.append((pair_id, count + slot, partial_count, support))
+                mode = packed_pair_mode(refs, support, 4 if shared_prefixes else 2)
+                register_direct.append(mode)
+                if direct_coupling and (mode == 2 or (mode == 1 and shared_prefixes)):
+                    for ref in refs:
+                        addresses = direct_coupling[ref.node]
+                        addresses[ref.side] = right_pairs[pair_id].offset
+                        if mode == 2:
+                            addresses[2 + ref.side] = partial_count
+                partial_count += width
+                events.extend(((start, entry, 1), (stop, entry, 0)))
+            pair_events.extend(sorted(events, key=lambda e: (e[0], e[2])))
+            for operation, item, _, _, fused_root in steps[begin:end]:
+                if operation in (0, 3):
+                    value, left, right, width, rows = nodes[item]
+                    if left < 0:
+                        left_base = ~left
+                        if left_base in pair_by_input:
+                            left = count + local_pairs[pair_by_input[left_base]]
+                        else:
+                            left = ~mapping[left_base]
+                    if right in pair_by_input:
+                        pair_index = pair_by_input[right]
+                        right = ~(count + local_pairs[pair_index])
+                    else:
+                        right = mapping[right]
+                    nodes[item] = value, left, right, width, rows
+                if operation == 1 or operation == 3:
+                    root_id = item if operation == 1 else fused_root
+                    value, *info = roots[root_id]
+                    factor_first, factor_end = roots[root_id][5:7]
+                    scalar_factors[factor_first:factor_end] = [
+                        mapping[component] for component in scalar_factors[factor_first:factor_end]
+                    ]
+                    if value < 0:
+                        value_base = ~value
+                        if value_base in pair_by_input:
+                            value = count + local_pairs[pair_by_input[value_base]]
+                        else:
+                            value = ~mapping[value_base]
+                        roots[root_id] = (value, *info)
+            ordered_groups.append((*groups[index], pair_begin, len(pair_events)))
+            peak_pair_slots = max(peak_pair_slots, pair_slots)
+        first = first_group
+        local_work = [work[index] for index in records]
+        local_limits = [group_limits[index] for index in records]
+        slices_needed = 1 if first_owner else max(1, (sum(local_work) + 3071) // 3072)
+        max_slices = 64 if shared_prefixes else 36
+        if shared_prefixes and sm_count and slices_needed > sm_count:
+            max_slices = max(max_slices, min(slices_needed, 2 * sm_count))
+        max_slices = min(max_slices, len(records))
+        channel_tiles = (max(local_limits) + contract_tile - 1) // contract_tile
+        cohort_work = sum(w * limit for w, limit in zip(local_work, local_limits, strict=True))
+        if cohort_work > dominant_work:
+            dominant_work = cohort_work
+            dominant_cohort = len(cohorts)
+            dominant_partitions = channel_tiles * max_slices
+            dominant_slices = slices_needed
+            dominant_ctas = ctas(bases)
+        if fill_staged_grid:
+            max_slices = min(len(records), max(max_slices, 2 * sm_count))
+        shared = scope_bytes(bases)
+        cohorts.append((len(cuts), max_slices, slices_needed,
+                        channel_tiles, shared, input_begin, input_count))
+        cuts.extend(first + cut for cut in balanced_cuts(local_work, max_slices))
+        ordered_limits.extend(local_limits)
+    large_workload = shared_prefixes and 0 < sm_count < dominant_slices
+    tables = [(kind, name, ordered_groups if name == "CG_GROUPS" else values)
+              for kind, name, values in tables]
+    pair_indices_fit = all(max(pair.block["shape"]) <= 65536 for pair in right_pairs)
+    tables, compact_edges, has_hot, has_cold = pack_edge_tables(tables, pair_indices_fit, element_size)
+    bounded_contract = (shared_prefixes and dominant_slices > 64 and dominant_ctas >= target_ctas
+                        and (full_channel_tiles or order == 3)
+                        and (not has_cold or (order == 3 and large_workload)))
+    compact_coefficients = bounded_contract or large_workload
+    nodes = next(values for _, name, values in tables if name == "CG_NODES")
+    leaf_members, leaf_slots = merge_right_leaf_families(tables, count + peak_pair_slots, left_sources, families=families)
+    rebalance_pairs = order == 3 and exact_pair_support
+    exact_pair_support |= staged_pair_support and narrower_pair_support
+    choose_owners = (order == 3 and not global_workspace
+                     and (shared_prefixes and exact_pair_support
+                          or right_pairs and not full_channel_tiles and len(cohorts) > 1))
+    issued = ()
+    if rebalance_pairs or choose_owners:
+        row_offsets = next(values for _, name, values in tables if name == "CG_ROWS")
+        issued = [amount for amount, _ in planned_group_work(
+            ordered_groups, ordered_limits, steps, nodes, roots, row_offsets, leaf_members,
+        )]
+    if rebalance_pairs:
+        rebalance_issued_work(cuts, cohorts, issued)
+    direct_coupling = [tuple(offsets) for offsets in direct_coupling]
+    if shared_prefixes:
+        direct_group_pair = register_direct
+    elif complete_leaves:
+        direct_group_pair = [mode if mode == 2 else 0 for mode in register_direct]
+    else:
+        direct_group_pair = []
+
+    return CGCohortPlan(
+        tables=tables, nodes=nodes, cohorts=cohorts, cuts=cuts, ordered_groups=ordered_groups,
+        ordered_limits=ordered_limits, input_map=input_map, group_pairs=group_pairs, pair_events=pair_events,
+        peak_pair_slots=peak_pair_slots, partial_count=partial_count, direct_coupling=direct_coupling,
+        direct_group_pair=direct_group_pair, register_direct=register_direct, dominant_work=dominant_work,
+        dominant_partitions=dominant_partitions, dominant_cohort=dominant_cohort,
+        exact_pair_support=exact_pair_support, large_workload=large_workload, compact_edges=compact_edges,
+        has_hot=has_hot, has_cold=has_cold, bounded_contract=bounded_contract,
+        compact_coefficients=compact_coefficients, leaf_members=leaf_members, leaf_slots=leaf_slots,
+        choose_owners=choose_owners, issued=issued,
+    )
+
+
+@dataclass(frozen=True)
+class CGChannelWindows:
+    tile: int
+    tiles: int
+    shared_limit: int
+    budget: int
+    work: int
+    channel_windows: bool
+    private_input_adjoint: bool
+    projected_windows: bool
+    retained_projection: bool
+    expanded_windows: bool
+    wide_masks: bool
+    cooperate_bands: bool
+
+
+def plan_channel_windows(
+    meta, work, group_limits, owner_channels, *, order, planes, output_dim, shared_limit, projection,
+    right_pairs, sparse_channels, uniform_inputs, allow_channel_windows, global_workspace,
+):
+    """Fit the contraction's active channel windows to the block memory budget."""
+    element_size = meta.get("element_size", 4)
+    adjoint_fields = (1 + (order == 3)) if order else 0
+    raw_weights = meta.get("raw_register_weights", False)
+    channel_tile = 32
+    tiles = (owner_channels + channel_tile - 1) // channel_tile
+    retained_projection = order == 3 and meta["use_reduced_cg"] and projection is not None and not right_pairs
+    window_work, peak_work = sum(work), max(work, default=0)
+    can_share_work = window_work > 2 * REGISTER_GROUP_WORK
+    plane_bytes = channel_tile * element_size
+    needs_expansion = (window_work > 18 * REGISTER_GROUP_WORK or peak_work > REGISTER_GROUP_WORK
+                       or 2 * plane_bytes * planes > shared_limit)
+    register_window_planes = planes - adjoint_fields * meta["input_dim"] - 2 * output_dim
+    attribute_planes = adjoint_fields * meta["num_elements"]
+    two_row_bytes = 2 * plane_bytes * register_window_planes
+    trim_attribute_tail = two_row_bytes - 2 * plane_bytes * attribute_planes <= shared_limit < two_row_bytes
+    # The packed layout admits more resident work when the optional attribute
+    # tail alone would prevent ordinary two-row launches.
+    projected_windows = uniform_inputs and (
+        meta.get("projected_weight_windows", False)
+        or (retained_projection and (2 * window_work > TERMS_PER_SLICE
+                                     or (can_share_work and trim_attribute_tail)))
+    )
+    mask_words = (max(meta["input_dim"], len(work)) + 63) // 64
+    wider_windows = projected_windows or (retained_projection and (mask_words > 1 or needs_expansion))
+    mask_limit = 128 if wider_windows else 64
+    direct_windows = (meta["use_reduced_cg"] or projected_windows) and len(work) <= mask_limit
+    wide_masks = wider_windows and direct_windows and mask_words > 1
+    window_planes = planes
+    window_budget = REGISTER_GROUP_WORK
+    if wider_windows and direct_windows:
+        window_planes = register_window_planes
+        window_budget = PROJECTED_VALUE_GROUP_WORK * mask_words
+    window_bytes = 2 * plane_bytes * window_planes
+    minimum_window_bytes = window_bytes // 2 if retained_projection else window_bytes
+    optional_window_bytes = 0
+    if projected_windows:
+        # Attribute gradients extend the tile only on the launches that request them.
+        block_limit = shared_memory_budget(meta)
+        for tile_rows in (2, 1) if retained_projection else (2,):
+            full_bytes = tile_rows * plane_bytes * window_planes
+            active_bytes = tile_rows * plane_bytes * (window_planes - attribute_planes)
+            if active_bytes <= shared_limit and full_bytes <= block_limit:
+                optional_window_bytes = full_bytes
+                break
+    channel_windows = (
+        allow_channel_windows and not (raw_weights or global_workspace) and order == 3
+        and (direct_windows or sparse_channels)
+        and 0 < meta["input_dim"] <= (mask_limit if direct_windows else 32) and tiles > 1 and not right_pairs
+        and REGISTER_GROUP_WORK < window_work <= (18 if direct_windows else 6) * window_budget
+        and peak_work <= window_budget and (minimum_window_bytes <= shared_limit or optional_window_bytes > 0)
+    )
+    private_input_adjoint = channel_windows and direct_windows
+    if private_input_adjoint:
+        shared_limit = max(shared_limit, optional_window_bytes)
+    def issued_lanes(tile):
+        return tile * channel_tile_work(work, group_limits, tile)
+
+    cooperate_bands = False
+    if private_input_adjoint and sparse_channels:
+        half_tile = channel_tile // 2
+        if 8 * issued_lanes(half_tile) <= 7 * issued_lanes(channel_tile):
+            channel_tile = half_tile
+            # Pair warps only when the channel groups fill their logical lanes.
+            cooperate_bands = 16 * issued_lanes(half_tile // 2) > 15 * issued_lanes(half_tile)
+            tiles = (owner_channels + channel_tile - 1) // channel_tile
+            plane_bytes = channel_tile * element_size
+    expanded_windows = private_input_adjoint and wider_windows and needs_expansion
+
+    return CGChannelWindows(
+        channel_tile, tiles, shared_limit, window_budget, window_work, channel_windows, private_input_adjoint,
+        projected_windows, retained_projection, expanded_windows, wide_masks, cooperate_bands,
+    )
+
+
+class CGAtomTile(NamedTuple):
+    block_rows: tuple
+    shared_limit: int
+    paired_geometry: bool
+    single_warp_residency: int
+    warp_owners: int
+    attribute_owners: int
+
+
+def plan_atom_tile(
+    meta, windows, owner_channels, work, group_limits, roots, raw_widths, group_inputs, full_inputs, *,
+    projection, inline_projection, uniform_inputs, planes, input_fields, output_attr_fields, adjoint_fields,
+    scope_cap, band_budget, shared_per_sm,
+):
+    """Choose independent rows or shared warp owners within the available workspace."""
+    channel_tile, tiles, shared_limit = windows.tile, windows.tiles, windows.shared_limit
+    element_size = meta.get("element_size", 4)
+    words_per_element = element_size // 4
+    plane_bytes = channel_tile * element_size
+    attribute_planes = adjoint_fields * meta["num_elements"]
+    can_share_work = windows.work > 2 * REGISTER_GROUP_WORK
+    expanded_windows, projected_windows, wide_masks = windows.expanded_windows, windows.projected_windows, windows.wide_masks
+    retained_projection = windows.retained_projection
+    cooperate_bands = windows.cooperate_bands
+    single_warp_residency = 0
+    paired_geometry = False
+    warp_owners = 2
+    attribute_owners = 2
+
+    if windows.private_input_adjoint:
+        block_rows = (2, 1) if projection is not None or uniform_inputs else (4, 2, 1)
+        if expanded_windows or (retained_projection and projected_windows):
+            row_bytes = planes * plane_bytes
+            if not uniform_inputs and row_bytes <= band_budget < 2 * row_bytes:
+                block_rows = (1, 2)
+            if uniform_inputs and channel_tile == 32:
+                can_share_inputs = (expanded_windows and projected_windows and not inline_projection
+                                    and owner_channels % channel_tile == 0
+                                    and all(width == owner_channels for width in group_limits))
+                paired_bytes = ((input_fields * meta["input_dim"] + 2 * output_attr_fields) * plane_bytes
+                                if can_share_inputs else 0)
+                raw_words = adjoint_fields * words_per_element * meta["input_dim"]
+                block_limit = shared_memory_budget(meta)
+                minimum_pair_bytes = (paired_bytes - 2 * (channel_tile - 1) * attribute_planes * element_size
+                                      if raw_words >= 256 else paired_bytes)
+                can_partition = (paired_bytes > 0 and minimum_pair_bytes <= block_limit
+                                 and can_share_work
+                                 and all(root[2] == owner_channels for root in roots)
+                                 and sum(raw_widths.values()) == meta["input_dim"]
+                                 and set().union(*group_inputs) == set(full_inputs))
+                # Warp owners use the same input rows even when two independent
+                # rows would exceed the CTA limit.
+                rows, single_warp_residency, paired_geometry = cg_emit.projected_atom_rows(
+                    row_bytes, 2 * meta["num_elements"] * plane_bytes, shared_limit, shared_per_sm,
+                    meta.get("regs_per_multiprocessor", 64 * 1024), paired_bytes if can_partition else 0,
+                )
+                if paired_geometry:
+                    if raw_words >= 256:
+                        raw_bytes = input_fields * meta["input_dim"] * plane_bytes
+                        output_bytes = (output_attr_fields - attribute_planes) * plane_bytes
+                        warp_owners, paired_bytes, attribute_owners = cg_emit.shared_tile_owners(
+                            raw_bytes, output_bytes, attribute_planes * element_size, channel_tile,
+                            block_limit, shared_per_sm,
+                            meta.get("regs_per_multiprocessor", 64 * 1024),
+                            meta.get("max_threads_per_multiprocessor", 2048), len(work),
+                        )
+                        rows = warp_owners
+                    shared_limit = max(shared_limit, paired_bytes)
+                if rows == 1 and expanded_windows and wide_masks and not inline_projection:
+                    rows = 2
+                    single_warp_residency = 0
+                if rows != 2:
+                    block_rows = rows, *block_rows
+    else:
+        block_rows = min(scope_cap, tiles), 1
+    if cooperate_bands:
+        block_rows = (64 // channel_tile, *block_rows)
+
+
+    return CGAtomTile(block_rows, shared_limit, paired_geometry, single_warp_residency, warp_owners, attribute_owners)
+
+
+@dataclass(frozen=True)
+class StaticCGWalk:
+    groups: list
+    work: list
+    limits: list
+    inputs: list
+    threads: int
+    planes: int
+    full_scope_fits: bool
+    scope_work: int
+    work_budget: int
+    walk_work: int
+    gradient_bytes: int
+    mixed_prefix: bool
+    prune_prefix: bool
+    load_weights_on_use: bool
+    small_walk: bool
+    compact_scope: bool
+    short_reverse: bool
+    use_spine_budget: bool
+    split_step: int
+
+
+def plan_static_cg_walk(
+    meta, windows, projection, right_pairs, work, group_limits, arrays, group_inputs, compact_inputs, full_inputs,
+    scope_planes, scope_bytes, shared_residency, *, order, inline_projection, regular_first, sparse_channels, full_input_support,
+    count, planes, threads, shared_limit,
+):
+    """Select a short register walk and its resource limits before emitting it."""
+    element_size = meta.get("element_size", 4)
+    words_per_element = element_size // 4
+    raw_weights = meta.get("raw_register_weights", False)
+    mixed_prefix = (raw_weights and projection is not None) or element_size == 8
+    warp_projection = order == 0 and inline_projection
+    adjoint_fields = (1 + (order == 3)) if order else 0
+    primal_fields = 1 + (order >= 2)
+    attribute_planes = adjoint_fields * meta["num_elements"]
+    channel_tile, channel_windows = windows.tile, windows.channel_windows
+    groups, steps, roots = (arrays[name] for name in ("CG_GROUPS", "CG_STEPS", "CG_ROOTS"))
+
+    full_scope_fits = scope_bytes(planes, threads) <= shared_limit
+    compact_scope_fits = scope_planes(compact_inputs) * threads * element_size <= shared_limit
+    # A short walk can reuse one input load and one output store across all roots.
+    # Keep the same instruction budget as an inlined register group.
+    walk_work = sum(work)
+    linear_work = sum(roots[item][4] for operation, item, *_ in steps if operation == 1)
+    scope_work = walk_work + linear_work
+    projection_work = sum(map(len, projection)) if warp_projection else 0
+    walk_limit = max(group_limits, default=0)
+    uniform_prefix = all(op != 0 or limit == walk_limit for op, _, limit, *_ in steps)
+    static_work_limit = 2 * TERMS_PER_SLICE
+    ragged_register_scope = (element_size == 4 and meta["use_reduced_cg"] and sparse_channels
+                             and not (raw_weights or right_pairs) and projection is None)
+    short_ragged_walk = ragged_register_scope and not uniform_prefix and scope_work <= REGISTER_GROUP_WORK
+    ragged_register_walk = (order == 1 and ragged_register_scope
+                            and (short_ragged_walk or REGISTER_GROUP_WORK < scope_work <= static_work_limit))
+    mixed_prefix |= ragged_register_walk or (order == 3 and short_ragged_walk)
+    # Keep the short angular prefix bounded when the weight projection raises the work.
+    prune_prefix = ragged_register_walk or (warp_projection and
+                                            scope_work <= REGISTER_GROUP_WORK < scope_work + projection_work)
+    long_weight_scope = raw_weights and (scope_work > REGISTER_GROUP_WORK or prune_prefix)
+    load_weights_on_use = inline_projection and long_weight_scope
+    work_budget = REGISTER_GROUP_WORK
+    use_spine_budget = False
+    if long_weight_scope or regular_first:
+        # Budget the complete window, including the emitted adjoint couplings.
+        work_budget = PROJECTED_REVERSE_GROUP_WORK if order else PROJECTED_VALUE_GROUP_WORK
+    elif (order in (1, 2) and not right_pairs and projection is None
+          and REGISTER_GROUP_WORK < scope_work <= static_work_limit
+          and (ragged_register_walk or all(width == meta["channels"] for width in
+                                            (*meta["input_channels"], *meta["output_channels"])))):
+        # A single warp-sized channel tile keeps both value and adjoint on the live CG spine.
+        spine_planes = planes - attribute_planes
+        use_spine_budget = (attribute_planes > spine_planes
+                            and scope_work <= PROJECTED_REVERSE_GROUP_WORK)
+        scalar_fields = (spine_planes if use_spine_budget else planes) + 2 * primal_fields * count
+        register_words = words_per_element * scalar_fields + 32
+        register_file = meta.get("regs_per_multiprocessor", 64 * 1024)
+        # Leave headroom for spill-sensitive private second-reverse directions.
+        target_warps = 16 if order == 2 and not use_spine_budget else TARGET_WARPS
+        minimum_warps = target_warps // words_per_element
+        if register_words <= 255 and register_words * minimum_warps * 32 <= register_file:
+            work_budget = static_work_limit
+    if (order == 3 and element_size == 4 and not meta["use_reduced_cg"]
+            and projection is not None and not (raw_weights or right_pairs)):
+        registers = meta.get("regs_per_multiprocessor", 64 * 1024)
+        if (planes + 2 * count) * (16 * 32) <= registers:
+            work_budget = max(work_budget, 2 * REGISTER_GROUP_WORK)
+    small_walk = (bool(groups) and (full_scope_fits or compact_scope_fits) and not (right_pairs or channel_windows)
+                  and (uniform_prefix or mixed_prefix)
+                  and scope_work <= work_budget)
+    compact_scope = small_walk and compact_inputs != full_inputs
+    split_step = 0
+    # A split can retire more jets when they dominate the resident register budget.
+    long_adjoint_window = regular_first and not inline_projection and 2 * count > planes
+    if small_walk and (ragged_register_walk or long_adjoint_window) and not compact_scope and len(groups) > 1:
+        prefix_work = list(accumulate(work))[:-1]
+        selected = min(range(len(prefix_work)), key=lambda i: abs(2 * prefix_work[i] - walk_work))
+        split_step = groups[selected][1] - groups[0][0]
+    gradient_bytes = meta["num_elements"] * meta["weight_numel"] * element_size
+    # Preserve half the registers for the live contraction when the row is already complete.
+    register_words = meta.get("regs_per_multiprocessor", 64 * 1024) // (2 * max(16, TARGET_WARPS) * 32)
+    uniform_input = full_input_support
+    complete_short_row = (small_walk and not raw_weights and scope_work <= REGISTER_GROUP_WORK
+                          and (uniform_input or short_ragged_walk)
+                          and scope_planes(compact_inputs) <= register_words)
+    short_reverse = ((compact_scope or complete_short_row) and order == 1 and projection is None
+                     and gradient_bytes <= 32 * 1024)
+    if short_reverse and scope_planes(compact_inputs) * (2 * channel_tile) * element_size <= shared_limit:
+        threads = 2 * channel_tile
+    if raw_weights and not small_walk:
+        return None
+    if small_walk:
+        groups = [(groups[0][0], groups[-1][1])]
+        group_inputs = [compact_inputs]
+        group_limits = [walk_limit]
+        work = [walk_work]
+        if compact_scope:
+            planes = scope_planes(compact_inputs)
+        if use_spine_budget and order == 2 and not compact_scope:
+            wider = 2 * threads
+            attribute_bytes = attribute_planes * wider * element_size
+            blocks = TARGET_WARPS * 32 // wider
+            if 2 <= blocks <= shared_residency(attribute_bytes) and attribute_bytes <= shared_limit:
+                threads = wider
+
+    return StaticCGWalk(
+        groups, work, group_limits, group_inputs, threads, planes, full_scope_fits, scope_work, work_budget,
+        walk_work, gradient_bytes, mixed_prefix, prune_prefix, load_weights_on_use, small_walk, compact_scope,
+        short_reverse, use_spine_budget, split_step,
+    )
+
+
+class RegisterWindowPlacement(NamedTuple):
+    source: str
+    register_groups: int
+    terminal_inputs: tuple
+    cohorts: list
+    whole_bands: bool
+    shared_inputs: int
+    input_group_order: tuple
+    window_adjoints: tuple
+    partition: tuple | None
+    paired_windows: bool
+    single_warp_residency: int
+    retire_input: bool
+
+
+def place_register_windows(
+    meta, register_walk, register_groups, terminal_inputs, register_args, register_options,
+    windows, atom_tile, cohorts, input_layout, raw_widths, scalar_factors, roots, *,
+    threads, order, whole_bands, input_window_capacity, input_window_limit, ordinary_bytes, split_window_work,
+    retire_input, input_fields, output_attr_fields, window_registers, window_register_budget,
+    dense_attribute_bytes, shared_residency,
+):
+    """Assign the shared input rows and the live input adjoints used by the windows."""
+    element_size = meta.get("element_size", 4)
+    adjoint_fields = (1 + (order == 3)) if order else 0
+    adjoint_words = adjoint_fields * (element_size // 4)
+    attribute_planes = adjoint_fields * meta["num_elements"]
     registers_per_sm = meta.get("regs_per_multiprocessor", 64 * 1024)
-    stream_budget = 512 // element_size
-    private_reverse = order > 0 and element_size == 4 and not sparse_channels and projection is None
-    reverse_register_budget = min(stream_budget, registers_per_sm // (20 * 32))
-    stream_second = order == 2 and private_reverse
-    if stream_second:
-        stream_budget = reverse_register_budget
-    private_budget = min(224, registers_per_sm // (2 * threads) - 32)
-    staged_adjoint_bytes = 2 * meta["input_dim"] * threads * element_size
-    staged_adjoints = (
-        order == 3 and element_size == 4 and small_walk and not compact_scope
-        and constants["COMPLETE_INPUT"] and len(ordered_groups) == 1 and len(cohorts) == 1
-        and stream_budget < planes <= private_budget and channel_tile == 32
-        and active_inputs == input_capacity and staged_adjoint_bytes <= shared_limit
-        and cg_emit.coalesced_streaming_fits(input_layout, raw_widths)
-    )
-    load_weights_on_use |= inline_projection and staged_adjoints
-    inline_register_budget = registers_per_sm // (16 * 32) - 32
-    forward_weight_cache = (
-        warp_projection and element_size == 4 and full_channel_tiles
-        and 1 < meta["num_elements"] <= min(channel_tile, 16 // element_size)
-        and planes + meta["num_paths"] > inline_register_budget
-    )
-    uniform_bands = private_input_adjoint and len(cohorts) == 1 and active_inputs == input_capacity
-    window_register_budget = 192 if uniform_bands else 224
-    # Persistent adjoints, live CG jets, and arithmetic temporaries.
-    adjoint_words = adjoint_fields * words_per_element
-    window_registers = (adjoint_words * meta["input_dim"] + 2 * output_dim * words_per_element
-                        + 2 * (jet_bytes // 4) * constants["LIVE_COMPONENTS"] + 64)
-    group_weight_mix = projected_windows and uniform_bands and not inline_projection
-    direct_row_fusion = private_input_adjoint and projection is None and window_work > window_budget
-    fuse_walk = (
-        expanded_windows or direct_row_fusion or packed_step_limits
-        or (group_weight_mix and window_work > TERMS_PER_SLICE)
-        or (stream_second and small_walk and REGISTER_GROUP_WORK < scope_work <= PROJECTED_VALUE_GROUP_WORK)
-    )
-    input_supports = {}
-    split_window_work = walk_work > 2 * window_budget
-    retire_input = (expanded_windows and split_window_work and 32 % channel_tile == 0
-                    and max(meta["input_dim"], len(ordered_groups)) <= 64)
-    input_window_capacity = 0
-    input_window_limit = 0
-    if (expanded_windows and uniform_bands and full_channel_tiles
-            and group_weight_mix and channel_tile == 32 and (not paired_geometry or split_window_work)):
-        # Keep the window's group order when its input rows are shared by two
-        # owners. Size a virtual independent tile for the same staging plan.
-        independent_bytes = planes * threads * element_size if paired_geometry else cohorts[0][4]
-        ordinary_bytes = independent_bytes - attribute_planes * threads * element_size
-        input_window_capacity, input_window_limit = cg_emit.shared_input_capacity(
-            meta["input_dim"], ordinary_bytes, threads, element_size, smem_per_sm, registers_per_sm,
-        )
-    paired_bands = cooperate_bands and threads == 64 and len(cohorts) == 1
-    if paired_bands:
-        shared_bytes = (input_fields * meta["input_dim"] * 32 + output_attr_fields * threads) * element_size
-        cohorts = [(*cohorts[0][:4], shared_bytes, *cohorts[0][5:])]
-    register_walk, register_groups, terminal_inputs = "", 0, ()
-    if not shared_prefixes:
-        register_args = tables, pair_events, group_pairs, pairs, ordered_limits, leaf_members, register_direct
-        register_options = dict(
-            small_walk=small_walk, input_layout=input_layout, element_size=element_size,
-            all_register_groups=all_register_groups,
-            register_input_adjoint=register_input_adjoint or (channel_windows and not private_input_adjoint),
-            channel_windows=channel_windows, private_input_adjoint=private_input_adjoint,
-            inline_projection=(projection, meta) if inline_projection else None,
-            reverse_projection=order > 0 and inline_projection,
-            mixed_prefix=mixed_prefix or packed_step_limits, work_budget=work_budget, load_weights_on_use=load_weights_on_use,
-            split_step=split_step, forward_weight_cache=forward_weight_cache,
-            input_supports=input_supports if retire_input else None, group_weight_mix=group_weight_mix,
-            prune_prefix=prune_prefix or packed_step_limits, fold_parameter_guard=order == 1,
-            fuse_accumulation=fuse_walk, mark_input_phases=bool(input_window_limit),
-            optimize_raw_rows=(fuse_walk and private_input_adjoint
-                               and (threads == 32 or input_window_capacity or paired_bands or direct_row_fusion)),
-            early_store_budget=planes - stream_budget if stream_second and planes > stream_budget else None,
-        )
-        register_walk, register_groups, terminal_inputs = emit_register_walk(
-            *register_args, **register_options,
-        )
-    valid_windows = not (leaf_members or max_repeats or register_groups != len(ordered_groups))
-    window_tables, shared_full_band = "", False
-    if channel_windows and valid_windows:
-        window_tables, shared_full_band = cg_emit.emit_channel_windows(
-            tables, ordered_limits, owner_channels, channel_tile, meta["input_strides"],
-            direct_groups=private_input_adjoint, input_channels=meta["input_channels"], paired=paired_bands,
-        )
-    whole_bands = (expanded_windows and (wide_masks or input_window_limit > 0 or paired_geometry)
-                   and uniform_bands and full_channel_tiles and shared_full_band)
-    if channel_windows and (not valid_windows or (paired_geometry and not whole_bands)):
-        if require_register_windows:
-            return None
-        return emit_cg_layout(meta, graph, factors, limits, original_projection, right_pairs,
-                              order=order, allow_channel_windows=False, shared_memory_limit=shared_memory_limit)
+    smem_per_sm = meta.get("shared_memory_per_multiprocessor", 98304)
+    channel_tile, private_input_adjoint, wide_masks = windows.tile, windows.private_input_adjoint, windows.wide_masks
+    shared_limit, paired_geometry = atom_tile.shared_limit, atom_tile.paired_geometry
+    single_warp_residency = atom_tile.single_warp_residency
     shared_inputs, input_group_order, window_adjoints = 0, (), ()
     unplaced_register_walk = register_walk
     paired_windows = False
@@ -4762,6 +4553,571 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
             register_walk = register_walk.replace(cg_emit.SHARED_INPUT_PHASE + "\n", "")
         elif shared_inputs:
             register_walk, _, _, window_partition = place_inputs(register_walk)
+
+    return RegisterWindowPlacement(
+        register_walk, register_groups, terminal_inputs, cohorts, whole_bands, shared_inputs, input_group_order,
+        window_adjoints, window_partition, paired_windows, single_warp_residency, retire_input,
+    )
+
+
+def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, order=3, allow_channel_windows=True,
+                   shared_memory_limit=None, global_workspace=False, require_register_windows=False):
+    original_projection = projection
+    original = meta["cg_dag"]["weight_members"]
+    if any(members != ((basis, 1.),) for basis, members in enumerate(original)):
+        if projection is None:
+            projection = original
+        else:
+            merged = []
+            for row in projection:
+                weights = defaultdict(float)
+                for basis, scale in row:
+                    for path, coefficient in original[basis]:
+                        weights[path] += scale * coefficient
+                merged.append(tuple((path, value) for path, value in weights.items() if value))
+            projection = merged
+    element_size = meta.get("element_size", 4)
+    words_per_element = element_size // 4
+    raw_weights = meta.get("raw_register_weights", False)
+    regular_first = (raw_weights and order == 1 and element_size > 4
+                     and all(width == meta["channels"] for width in (*meta["input_channels"], *meta["output_channels"])))
+    inline_projection = raw_weights and not right_pairs and projection is not None
+    if inline_projection and order and materialize_original_weights(meta, projection, order):
+        inline_projection = False
+    output_dim = len(meta["output_offsets"])
+    primal_fields = 1 + (order >= 2)
+    adjoint_fields = (1 + (order == 3)) if order else 0
+    input_fields = primal_fields + adjoint_fields + (order == 3)
+    output_attr_fields = max(1, order) * output_dim + adjoint_fields * meta["num_elements"]
+    jet_bytes = element_size << max(0, order - 1)
+    planes = input_fields * meta["input_dim"] + output_attr_fields
+    shared_limit = (shared_memory_budget(meta, 2) if shared_memory_limit is None
+                    else min(shared_memory_limit, shared_memory_budget(meta)))
+    band_budget = shared_memory_budget(meta, 3)
+    if global_workspace:
+        shared_limit = (1 << 31) - 1
+    shared_prefixes = any(p.left >= meta["input_dim"] for p in right_pairs)
+    fill_staged_grid = shared_prefixes and meta.get("fill_staged_grid", False)
+    plan = depth_first_plan(meta, limits, graph, factors, projection, 1024 if shared_prefixes else 384,
+                            reverse=bool(order))
+    if plan is None:
+        return None
+    work, group_limits, count, tables = plan
+    weight_channels = meta["channels"]
+    owner_channels = weight_channels
+    if shared_prefixes or (order == 3 and right_pairs):
+        # Packed Jets only cover channels reached by a contraction or a cached coupling.
+        root_channels = max(group_limits, default=0)
+        pair_channels = max((pair.limit for pair in right_pairs), default=0)
+        owner_channels = max(root_channels, pair_channels) or weight_channels
+    projection_stride = "CHANNELS" if owner_channels == weight_channels else "WEIGHT_CHANNELS"
+    channel_tile = 32
+    tiles = (owner_channels + channel_tile - 1) // channel_tile
+    active_inputs = sum(meta["input_channels"])
+    input_capacity = meta["input_dim"] * meta["channels"]
+    sparse_channels = not shared_prefixes and 4 * active_inputs <= 3 * input_capacity
+    # Short mixed-width walks can accumulate each raw adjoint in registers and
+    # write it once per group, while keeping one common scope for both atom rows.
+    register_input_adjoint = (
+        order == 2 and sparse_channels and not right_pairs
+        and REGISTER_GROUP_WORK < sum(work) <= 6 * REGISTER_GROUP_WORK
+        and max(work) <= REGISTER_GROUP_WORK
+        and 2 * channel_tile * planes * element_size <= shared_limit
+    )
+    windows = plan_channel_windows(
+        meta, work, group_limits, owner_channels, order=order, planes=planes, output_dim=output_dim,
+        shared_limit=shared_limit, projection=projection, right_pairs=right_pairs, sparse_channels=sparse_channels,
+        uniform_inputs=active_inputs == input_capacity, allow_channel_windows=allow_channel_windows,
+        global_workspace=global_workspace,
+    )
+    channel_tile, tiles, shared_limit = windows.tile, windows.tiles, windows.shared_limit
+    channel_windows, private_input_adjoint = windows.channel_windows, windows.private_input_adjoint
+    if require_register_windows and not private_input_adjoint:
+        return None
+    expanded_windows, projected_windows, wide_masks = windows.expanded_windows, windows.projected_windows, windows.wide_masks
+    cooperate_bands, window_budget, window_work = windows.cooperate_bands, windows.budget, windows.work
+    attribute_planes = adjoint_fields * meta["num_elements"]
+
+    def issued_lanes(tile):
+        return tile * channel_tile_work(work, group_limits, tile)
+
+    if private_input_adjoint:
+        input_fields -= adjoint_fields
+        output_attr_fields -= 2 * output_dim
+        planes -= adjoint_fields * meta["input_dim"] + 2 * output_dim
+    warp_projection = order == 0 and inline_projection
+    wider_value_tile = order == 0 and (inline_projection or element_size == 8)
+    scope_cap = 1 if global_workspace or (
+        sparse_channels and not (register_input_adjoint or channel_windows or wider_value_tile)) else 2
+    arrays = {name: items for _, name, items in tables}
+    groups = arrays["CG_GROUPS"]
+    steps = arrays["CG_STEPS"]
+    nodes = arrays["CG_NODES"]
+    # Different mathematical operands can reuse a slot at disjoint times.
+    left_sources = [node[1] for node in nodes]
+    roots = arrays["CG_ROOTS"]
+    scalar_factors = arrays["CG_SCALAR_FACTORS"]
+    raw_widths = {
+        node["input_start"]: node["irrep_dim"]
+        for node in graph["nodes"] if node["kind"] == "input" and node["input_start"] < meta["input_dim"]
+    }
+    smem_per_sm = meta.get("shared_memory_per_multiprocessor", 98304)
+
+    def shared_residency(workspace_bytes):
+        return smem_per_sm // (workspace_bytes + SHARED_RESERVE)
+
+    full_inputs = tuple(sorted(raw_widths))
+    pair_by_input = {meta["input_dim"] + pair.offset: index for index, pair in enumerate(right_pairs)}
+    packed_inputs = set(pair_by_input)
+    group_inputs, group_packed_inputs = [], []
+    for first, end in groups:
+        bases, scalars = set(), set()
+        for operation, item, _, _, fused_root in steps[first:end]:
+            if operation in (0, 3):
+                _, left, right, _, _ = nodes[item]
+                bases.add(right)
+                if left < 0:
+                    bases.add(~left)
+            if operation in (1, 3):
+                root = roots[item if operation == 1 else fused_root]
+                if root[0] < 0:
+                    bases.add(~root[0])
+                scalars.update(scalar_factors[root[5]:root[6]])
+        group_inputs.append(tuple(sorted((bases - packed_inputs) | scalars)))
+        group_packed_inputs.append(bases & packed_inputs)
+
+    def scope_planes(raw):
+        dimensions = sum(raw_widths[base] for base in raw)
+        return input_fields * dimensions + output_attr_fields
+
+    compact_inputs = full_inputs
+    if order and meta["use_reduced_cg"] and not right_pairs:
+        reachable = tuple(sorted(set().union(*group_inputs)))
+        dimensions = sum(raw_widths[base] for base in reachable)
+        if 0 < 2 * dimensions <= meta["input_dim"]:
+            compact_inputs = reachable
+    # Channel-window masks address the original input components.
+    workspace_planes = planes if channel_windows else max(map(scope_planes, group_inputs), default=planes)
+    atom_tile = plan_atom_tile(
+        meta, windows, owner_channels, work, group_limits, roots, raw_widths, group_inputs, full_inputs,
+        projection=projection, inline_projection=inline_projection, uniform_inputs=active_inputs == input_capacity,
+        planes=planes, input_fields=input_fields, output_attr_fields=output_attr_fields, adjoint_fields=adjoint_fields,
+        scope_cap=scope_cap, band_budget=band_budget, shared_per_sm=smem_per_sm,
+    )
+    block_rows, shared_limit, paired_geometry, single_warp_residency, warp_owners, attribute_owners = atom_tile
+
+    def dense_attribute_bytes(block_threads):
+        lanes = block_threads if warp_owners == attribute_owners else (channel_tile - 1) * attribute_owners + warp_owners
+        return attribute_planes * lanes * element_size
+
+    def scope_bytes(count, block_threads):
+        input_threads = channel_tile if paired_geometry else block_threads
+        live = (count - output_attr_fields) * input_threads + (output_attr_fields - attribute_planes) * block_threads
+        return live * element_size + dense_attribute_bytes(block_threads)
+
+    for rows_per_block in block_rows:
+        threads = channel_tile * rows_per_block
+        if scope_bytes(workspace_planes, threads) <= shared_limit:
+            break
+    else:
+        return None
+
+    static_walk = plan_static_cg_walk(
+        meta, windows, projection, right_pairs, work, group_limits, arrays, group_inputs, compact_inputs, full_inputs,
+        scope_planes, scope_bytes, shared_residency, order=order, inline_projection=inline_projection, regular_first=regular_first,
+        sparse_channels=sparse_channels, full_input_support=active_inputs == input_capacity,
+        count=count, planes=planes, threads=threads, shared_limit=shared_limit,
+    )
+    if static_walk is None:
+        return None
+    groups, work, group_limits, group_inputs = static_walk.groups, static_walk.work, static_walk.limits, static_walk.inputs
+    threads, planes, full_scope_fits = static_walk.threads, static_walk.planes, static_walk.full_scope_fits
+    scope_work, work_budget, walk_work = static_walk.scope_work, static_walk.work_budget, static_walk.walk_work
+    gradient_bytes, mixed_prefix, prune_prefix = static_walk.gradient_bytes, static_walk.mixed_prefix, static_walk.prune_prefix
+    load_weights_on_use, small_walk, compact_scope = (
+        static_walk.load_weights_on_use, static_walk.small_walk, static_walk.compact_scope,
+    )
+    short_reverse, use_spine_budget, split_step = static_walk.short_reverse, static_walk.use_spine_budget, static_walk.split_step
+    full_ctas = shared_residency(scope_bytes(planes, threads))
+    output_channels = meta["channels"]
+    full_channel_tiles = (output_channels % channel_tile == 0
+                          and all(width == output_channels for width in group_limits)
+                          and all(pair.limit == output_channels for pair in right_pairs))
+    static_group_limit = 1024
+    static_work_budget = 4 * static_group_limit
+    limit_pair_emission = (
+        not shared_prefixes
+        and sum(len(pair.block["coefficients"]) for pair in right_pairs) > static_work_budget
+    )
+    target_ctas = 12 if sparse_channels else 8
+    if shared_prefixes and (full_channel_tiles or not order):
+        registers_per_sm = meta.get("regs_per_multiprocessor", 64 * 1024)
+        target_ctas = max(1, registers_per_sm // (128 * threads))
+        # Look for more parallelism when the full primal tile already meets the
+        # conservative register budget. Tiles that already require compact input keep that budget.
+        if not order and full_ctas >= target_ctas:
+            target_ctas = max(1, registers_per_sm // (64 * threads))
+
+    def ctas(raw):
+        used = scope_bytes(scope_planes(raw), threads)
+        return shared_residency(used) if used <= shared_limit else 0
+
+    buckets = group_cohort_inputs(
+        group_inputs, full_inputs, work, ctas, full_ctas=full_ctas, target_ctas=target_ctas,
+        full_scope_fits=full_scope_fits, compact_scope=compact_scope,
+        prefer_small_scope=not (register_input_adjoint or channel_windows),
+    )
+    # Keep dx live across groups when their input scopes overlap and a complete
+    # first-reverse tile fits. Small grids can still split the walks at launch.
+    first_owner = (order == 1 and full_channel_tiles and full_scope_fits
+                   and not (right_pairs or global_workspace)
+                   and sum(raw_widths[base] for scope in buckets for base in scope) > meta["input_dim"])
+    if first_owner:
+        buckets = {full_inputs: list(range(len(groups)))}
+
+    pair_widths = {base: right_pairs[index].block["shape"][0] for base, index in pair_by_input.items()}
+    walk = merge_pair_scopes(
+        steps, groups, group_limits, work, buckets, group_packed_inputs, raw_widths, pair_widths,
+        shared_prefixes=shared_prefixes, output_dim=output_dim,
+    )
+    steps, groups, work, group_limits, buckets = walk
+
+    contract_tile = channel_tile
+    split_pair_tile = threads == 2 * channel_tile if shared_prefixes else order == 3 and bool(right_pairs)
+    if (order >= 2 and split_pair_tile and len(set(group_limits)) > 1
+            and 4 * issued_lanes(channel_tile // 2) <= 3 * issued_lanes(channel_tile)):
+        contract_tile = channel_tile // 2
+    sm_count = meta.get("multiprocessor_count", 0)
+    schedule = schedule_cg_cohorts(
+        walk, tables, arrays, right_pairs, pair_by_input, left_sources, raw_widths, ctas,
+        lambda bases: scope_bytes(scope_planes(bases), threads),
+        count=count, order=order, contract_tile=contract_tile, target_ctas=target_ctas, element_size=element_size,
+        shared_prefixes=shared_prefixes, limit_pair_emission=limit_pair_emission, full_channel_tiles=full_channel_tiles,
+        first_owner=first_owner, fill_staged_grid=fill_staged_grid, global_workspace=global_workspace, sm_count=sm_count,
+    )
+    tables, nodes = schedule.tables, schedule.nodes
+    cohorts, cuts, ordered_groups, ordered_limits = schedule.cohorts, schedule.cuts, schedule.ordered_groups, schedule.ordered_limits
+    direct_coupling, direct_group_pair = schedule.direct_coupling, schedule.direct_group_pair
+    group_pairs, partial_count = schedule.group_pairs, schedule.partial_count
+    leaf_members, leaf_slots = schedule.leaf_members, schedule.leaf_slots
+    bounded_contract, large_workload = schedule.bounded_contract, schedule.large_workload
+    compact_edges, exact_pair_support = schedule.compact_edges, schedule.exact_pair_support
+    cached_scalar, max_repeats = -1, 0
+    used_scalars = set(scalar_factors)
+    if not right_pairs and len(cohorts) == 1 and len(used_scalars) == 1:
+        cached_scalar = next(iter(used_scalars))
+        max_repeats = max((root[6] - root[5] for root in roots), default=0)
+        power_bytes = max_repeats * threads * jet_bytes
+        if cohorts[0][4] + power_bytes > smem_per_sm // 10:
+            max_repeats = 0
+        if max_repeats > 1:
+            row = cohorts[0]
+            cohorts[0] = (*row[:4], row[4] + power_bytes, *row[5:])
+            for i, root in enumerate(roots):
+                repeat = root[6] - root[5]
+                if repeat > 1:
+                    roots[i] = (*root[:5], ~cached_scalar, repeat, root[7])
+        else:
+            max_repeats = 0
+    packed_steps = [None] * len(steps)
+    for first, end, event, event_end in ordered_groups:
+        for i in range(first, end):
+            while event < event_end and schedule.pair_events[event][0] <= i:
+                event += 1
+            operation, index, limit, advance, root = steps[i]
+            target = advance if operation == 0 else root
+            packed_steps[i] = ((limit << 3) | operation, index, target, event)
+    tables = [(kind, name, packed_steps if name == "CG_STEPS" else values) for kind, name, values in tables]
+    compact_couplings = all(-32768 <= component < 32768 for node in nodes for component in node[:4])
+    pair_workspace = plan_pair_workspace(
+        meta, right_pairs, PairTileGeometry(order, channel_tile, contract_tile, threads, owner_channels, tiles),
+        steps, roots, leaf_members, group_pairs, direct_group_pair, direct_coupling, partial_count=partial_count,
+        shared_prefixes=shared_prefixes, full_channel_tiles=full_channel_tiles, bounded_contract=bounded_contract,
+        large_workload=large_workload, limit_pair_emission=limit_pair_emission, static_group_limit=static_group_limit,
+        static_work_budget=static_work_budget,
+    )
+    (pairs, pair_rows, pair_edges, pair_grad_rows, pair_grad_edges,
+     pair_users, pair_members, pair_groups, static_raw_groups, raw_group_work) = build_pair_tables(
+        right_pairs, pair_workspace, compact_coefficients=schedule.compact_coefficients,
+    )
+    group_pairs, direct_coupling = pair_workspace.group_pairs, pair_workspace.direct_coupling
+    pair_components, partial_count = pair_workspace.pair_components, pair_workspace.partial_count
+    raw_buckets, prefix_buckets = pair_workspace.raw_buckets, pair_workspace.prefix_buckets
+    value_bands, partial_bands = pair_workspace.value_bands, pair_workspace.partial_bands
+    compact_pack, pack_padding = pair_workspace.compact_pack, pair_workspace.pack_padding
+    cache_bytes = pair_workspace.cache_bytes
+    full_pack_support = (all(p[5] == meta["channels"] for p in pairs)
+                         and all(width == meta["channels"] for _, width in pair_users))
+    # The streaming loads cover full physical owner tiles.
+    stream_packed = element_size == 4 and full_pack_support and meta["channels"] % channel_tile == 0
+    packed_load = ("__ldcs" if stream_packed else "__ldg") if element_size == 4 else "load_packed"
+    covered = 0
+    if len(cohorts) == 1 and cohorts[0][1] == 1:
+        covered = min(owner_channels, cohorts[0][3] * contract_tile)
+    compact_input = any(c[-1] != meta["input_dim"] for c in cohorts)
+    cohort_threshold = 4 if full_pack_support else 3
+    parallel_cohorts = not global_workspace and (not shared_prefixes or len(cohorts) >= cohort_threshold)
+    constants = dict(
+        **({"PARALLEL_CONTRACT": 1} if parallel_cohorts else {}),
+        HAS_DIRECT_INPUT=int(any(direct_group_pair)),
+        **({"SCALAR_REPEATS": max_repeats, "CACHED_SCALAR_INPUT": cached_scalar} if max_repeats else {}),
+        DERIVATIVE_ORDER=order, RAW_INPUT_FIELDS=primal_fields, RAW_ADJOINT_FIELDS=adjoint_fields,
+        THREADS=threads, CHANNEL_TILE=contract_tile, CHANNELS=owner_channels,
+        **({"WEIGHT_CHANNELS": weight_channels} if owner_channels != weight_channels else {}),
+        INPUT_COMPONENTS=meta["input_dim"], OUTPUT_COMPONENTS=output_dim, NUM_ELEMENTS=meta["num_elements"],
+        INPUT_SIZE=meta["input_size"], OUTPUT_SIZE=meta["output_dim"],
+        WEIGHT_SIZE=len(projection) * meta["channels"] if projection is not None and not inline_projection else meta["weight_numel"],
+        SHARED_BYTES=0, COHORT_COUNT=len(cohorts),
+        # Raw gradients are fully written only when no staged pair adds to them.
+        COMPLETE_INPUT=int(covered > 0 and not compact_input and not pairs and covered >= max(meta["input_channels"], default=0)),
+        COMPLETE_OUTPUT=int(covered > 0 and covered >= max(meta["output_channels"], default=0)),
+        HAS_HOT_EDGES=int(schedule.has_hot), HAS_COLD_EDGES=int(schedule.has_cold),
+        COMPACT_INPUT=int(compact_input),
+        RAGGED=int(any(x < meta["channels"] for x in (limits.values() if isinstance(limits, dict) else limits))), LIVE_COMPONENTS=max(1, count + schedule.peak_pair_slots + leaf_slots),
+        HAS_LEAF_FAMILIES=int(bool(leaf_members)),
+        PAIR_COUNT=len(pairs), PAIR_GROUP_COUNT=len(pair_groups), BASE_PAIR_GROUPS=pair_workspace.base_group_count,
+        PAIR_COMPONENTS=pair_components, PAIR_PARTIALS=partial_count,
+        VALUE_TILE_ROWS=value_bands[-1] if value_bands else 0,
+        PARTIAL_TILE_ROWS=partial_bands[-1] if partial_bands else 0,
+        STATIC_PAIR_GROUPS=pair_workspace.static_groups,
+        MAX_PREFIX_INPUT=max((item[2] for item in (*prefix_buckets, *raw_buckets)), default=1),
+        PREFIX_TILE_SUPPORT=int(pair_workspace.prefix_tile_support),
+        PREFIX_COMPACT_PACK=int(compact_pack),
+        PREFIX_PACK_PADDING=int(pack_padding),
+        PREFIX_WARPS=pair_workspace.prefix_warps,
+        PACK_WARPS=4,
+        PREFIX_FULL_SUPPORT=int(full_pack_support),
+        PAIR_THREADS=32 if owner_channels <= channel_tile else 64,
+        MAX_PAIR_INPUT=max((pair[6] + (pair[7] if pair[1] != pair[2] else 0) for pair in pairs), default=1),
+        MAX_PAIR_SIZE=max((pair[3] for pair in pairs), default=1),
+        HAS_PROJECTION=int(projection is not None and not inline_projection),
+    )
+    use_leaf_transpose = order > 0 and bool(leaf_members)
+    leaf_data = []
+    rendered_leaf_members = leaf_members or [(0, 0, 0, 0)]
+    if use_leaf_transpose:
+        constants["LEAF_CLOSE_TILE"] = 4
+        (rendered_leaf_members, seed_rows, seed_edges, tiles, left_rows, offsets,
+         close_edges) = leaf_transpose_tables(tables, leaf_members, constants["LEAF_CLOSE_TILE"])
+        leaf_data = [
+            ("LeafCloseTile", "CG_LEAF_CLOSE_TILES", tiles or [(0, 0)]),
+            ("LeafCloseRow", "CG_LEAF_CLOSE_LEFT", left_rows or [(0, 0)]),
+            ("int", "CG_LEAF_CLOSE_ROWS", offsets or [0]),
+            ("LeafCloseEdge", "CG_LEAF_CLOSE_EDGES", close_edges or [(0, "Element(0)")]),
+            ("int", "CG_LEAF_SEED_ROWS", seed_rows),
+            ("LeafSeedEdge", "CG_LEAF_SEED_EDGES", seed_edges),
+        ]
+    data = [("Component", name.upper(), component_layout(meta, name)) for name in ("input", "output")]
+    group_pair_fields = 4 if exact_pair_support else 3
+    group_pair_data = [entry[:group_pair_fields] for entry in group_pairs] or [(0,) * group_pair_fields]
+    owner_plan = None
+    if schedule.choose_owners:
+        owner_plan = plan_slice_owners(cuts, cohorts, [max(1, n) for n in schedule.issued], ordered_limits,
+                                       contract_tile, cache_bytes)
+    if owner_plan:
+        _, owner_offsets, owners, owner_groups = owner_plan
+        data.extend((("OwnerSlice", "CG_SLICE_OWNERS", owners), ("int", "CG_SLICE_GROUPS", owner_groups)))
+    else:
+        data.append(("int", "CUTS", cuts))
+    data.extend([("int", "LIMITS", ordered_limits), ("int", "INPUT_MAP", schedule.input_map), ("Pair", "CG_PAIRS", pairs or [(0,)*11]),
+                 ("PairUser", "CG_PAIR_USERS", pair_users or [(0,0)]),
+                 ("int", "CG_PREFIX_ADJOINTS", [pair_workspace.packed_parent_partials.get(key, 0) for key in pair_workspace.by_operands] or [0]),
+                 ("PairGroup", "CG_PAIR_GROUPS", pair_groups or [(0, 0, 0)]),
+                 ("int", "CG_PAIR_MEMBERS", pair_members or [0]),
+                 ("LeafMember", "CG_LEAF_MEMBERS", rendered_leaf_members), *leaf_data,
+                 ("int", "CG_PAIR_GRAD_ROWS", pair_grad_rows or [0]),
+                 ("Edge", "CG_PAIR_GRAD_EDGES", pair_grad_edges or [(0,0,"Element(0)")]),
+                 ("int", "CG_PAIR_EVENTS", [(pair << 1) | start for _, pair, start in schedule.pair_events] or [0]),
+                 ("DirectOffsets", "CG_DIRECT_COUPLING", direct_coupling or [(-1, -1, -1, -1)]),
+                 ("int", "CG_DIRECT_GROUP_PAIR", direct_group_pair or [0]),
+                 ("GroupPair", "CG_GROUP_PAIRS", group_pair_data),
+                 ("int", "CG_PAIR_ROWS", pair_rows or [0]),
+                 ("Edge", "CG_PAIR_EDGES", pair_edges or [(0,0,"Element(0)")]), *tables])
+    if pair_workspace.packed_right_partials:
+        data.append(("int", "CG_RIGHT_PREFIX_ADJOINTS", [pair_workspace.packed_right_partials.get(key, 0) for key in pair_workspace.by_operands]))
+    data.append(("int", "CG_PAIR_VALUE_SUPPORT", pair_workspace.stored_channels if pack_padding else [0]))
+    prefix_padding_setup = prefix_padding_store = ""
+    if not compact_pack and any(pair_workspace.padding_ends):
+        data.append(("int", "CG_PAIR_PADDING_ENDS", pair_workspace.padding_ends))
+        prefix_padding_setup = """    const int padding_end = !Raw && PREFIX_TILE_SUPPORT && blockIdx.x % channel_tiles == 0
+        ? CG_PAIR_PADDING_ENDS[first_group + blockIdx.y] : 0;
+"""
+        prefix_padding_store = """                // Tile zero owns the tail. All logical tiles stay disjoint.
+                for (int tile = channel_tiles; tile < padding_end; ++tile) {
+                    const PairOwner padding{atom, tile * 32 + lane, owner.linear + Index(tile) * 32};
+                    if (value_column_live(padding.channel, pair.offset))
+                        packed[pair_address(padding, pair.offset + c, PAIR_COMPONENTS)] = PackedJet{};
+                }
+"""
+    metadata = (["struct OwnerSlice { int channel, begin, end; };",
+                 "static constexpr int CG_OWNER_OFFSETS[] = {" + ", ".join(map(str, owner_offsets)) + "};"]
+                if owner_plan else [])
+    for kind, name, values in data:
+        values = tuple(values)
+        declaration = array(kind, name, values or ["{}"])
+        if bounded_contract and not large_workload and name in {"CG_PAIR_ROWS", "CG_PAIR_GRAD_ROWS"}:
+            declaration = f"__device__ const int {name}[] = {{{', '.join(map(str, values))}}};"
+        if name == "CG_HOT_EDGES" and not (private_input_adjoint and wide_masks):
+            declaration = declaration.replace("__device__ const Edge", "__constant__ Edge")
+        if private_input_adjoint and name in ("INPUT", "OUTPUT", "INPUT_MAP") and len(values) <= 64:
+            declaration = declaration.replace("__device__ const ", "__constant__ ", 1)
+        metadata.append(declaration)
+    weight_paths = projection if projection is not None else [((i, 1.),) for i in range(len(original))]
+    projection_source = weight_projection_kernel(meta, weight_paths, limits, channel_stride=projection_stride)
+    packed_register_walk = (order == 3 and meta["use_reduced_cg"] and right_pairs and not shared_prefixes
+                            and sum(work) * element_size <= pair_workspace.static_work_budget * 4
+                            and (full_channel_tiles or not limit_pair_emission))
+    packed_step_limits = packed_register_walk and not full_channel_tiles
+    overlap_packed = packed_register_walk and full_channel_tiles and not limit_pair_emission and cache_bytes and sm_count
+    overlap_batches = shared_prefixes or exact_pair_support or overlap_packed
+    batch_stream, batch_values, batch_partial = (
+        ("batch_stream", "batch_values", "batch_partial") if overlap_batches else ("stream", "pair_values", "pair_partial")
+    )
+    contract_bounds = "" if shared_prefixes else "__launch_bounds__(THREADS, 384 / THREADS)"
+    if bounded_contract or (order == 3 and limit_pair_emission):
+        register_threads = meta.get("regs_per_multiprocessor", 64 * 1024) // 128
+        contract_bounds = f"__launch_bounds__(THREADS, {register_threads} / THREADS)"
+    elif large_workload and order == 1 and full_channel_tiles:
+        contract_bounds = f"__launch_bounds__(THREADS, {2 * TARGET_WARPS} * 32 / THREADS)"
+    known_storage_work = checked_lanes = 0
+    if direct_coupling and leaf_members:
+        row_offsets = next(values for _, name, values in tables if name == "CG_ROWS")
+        for operation, member, limit, _, _ in steps:
+            if operation != 4:
+                continue
+            checked_lanes += (limit + channel_tile - 1) // channel_tile * channel_tile
+            coupling = leaf_members[member][0]
+            _, left, right, width, row = nodes[coupling]
+            left_offset, right_offset, _, right_adjoint = direct_coupling[coupling]
+            if left >= 0 and right < 0 and left_offset < 0 and right_offset >= 0 and right_adjoint >= 0:
+                row = row if row >= 0 else ~row
+                known_storage_work += limit * (row_offsets[row + width] - row_offsets[row])
+    fixed_storage = known_storage_work > 6 * checked_lanes
+    fixed_template = "template<bool Constant, bool Cached>"
+    left_value = "cg.left >= 0 ? left_input.read(e.left) : ws.input(~left)"
+    right_value = "Cached ? right_input.read(c) : ws.input(cg.right + c)"
+    write_right = "direct.write_right) write_partial(direct.right_adjoint, c, grad);"
+    if fixed_storage:
+        fixed_template = "template<bool Constant, bool Cached, bool FixedOperands = false>"
+        left_value = f"FixedOperands ? ws.value.read(cg.left + e.left)\n                    : ({left_value})"
+        right_value = f"FixedOperands ? OperandView{{direct.right, 32}}.read(c)\n                : ({right_value})"
+        write_right = "FixedOperands || " + write_right
+    input_layout = tuple(component_layout(meta, "input"))
+    if compact_scope:
+        input_layout = tuple(input_layout[i] for i in schedule.input_map)
+    if packed_register_walk and not limit_pair_emission:
+        work_budget = max(work_budget, PROJECTED_VALUE_GROUP_WORK * 4 // element_size)
+    all_register_groups = (
+        (private_input_adjoint or (pair_workspace.bounded_pair_scope or packed_register_walk) and not limit_pair_emission)
+        and sum(work) <= 18 * window_budget
+    )
+    if expanded_windows:
+        work_budget = max(work_budget, window_budget)
+    registers_per_sm = meta.get("regs_per_multiprocessor", 64 * 1024)
+    stream_budget = 512 // element_size
+    private_reverse = order > 0 and element_size == 4 and not sparse_channels and projection is None
+    reverse_register_budget = min(stream_budget, registers_per_sm // (20 * 32))
+    stream_second = order == 2 and private_reverse
+    if stream_second:
+        stream_budget = reverse_register_budget
+    private_budget = min(224, registers_per_sm // (2 * threads) - 32)
+    staged_adjoint_bytes = 2 * meta["input_dim"] * threads * element_size
+    staged_adjoints = (
+        order == 3 and element_size == 4 and small_walk and not compact_scope
+        and constants["COMPLETE_INPUT"] and len(ordered_groups) == 1 and len(cohorts) == 1
+        and stream_budget < planes <= private_budget and channel_tile == 32
+        and active_inputs == input_capacity and staged_adjoint_bytes <= shared_limit
+        and cg_emit.coalesced_streaming_fits(input_layout, raw_widths)
+    )
+    load_weights_on_use |= inline_projection and staged_adjoints
+    inline_register_budget = registers_per_sm // (16 * 32) - 32
+    forward_weight_cache = (
+        warp_projection and element_size == 4 and full_channel_tiles
+        and 1 < meta["num_elements"] <= min(channel_tile, 16 // element_size)
+        and planes + meta["num_paths"] > inline_register_budget
+    )
+    uniform_bands = private_input_adjoint and len(cohorts) == 1 and active_inputs == input_capacity
+    window_register_budget = 192 if uniform_bands else 224
+    # Persistent adjoints, live CG jets, and arithmetic temporaries.
+    adjoint_words = adjoint_fields * words_per_element
+    window_registers = (adjoint_words * meta["input_dim"] + 2 * output_dim * words_per_element
+                        + 2 * (jet_bytes // 4) * constants["LIVE_COMPONENTS"] + 64)
+    group_weight_mix = projected_windows and uniform_bands and not inline_projection
+    direct_row_fusion = private_input_adjoint and projection is None and window_work > window_budget
+    fuse_walk = (
+        expanded_windows or direct_row_fusion or packed_step_limits
+        or (group_weight_mix and window_work > TERMS_PER_SLICE)
+        or (stream_second and small_walk and REGISTER_GROUP_WORK < scope_work <= PROJECTED_VALUE_GROUP_WORK)
+    )
+    input_supports = {}
+    split_window_work = walk_work > 2 * window_budget
+    retire_input = (expanded_windows and split_window_work and 32 % channel_tile == 0
+                    and max(meta["input_dim"], len(ordered_groups)) <= 64)
+    input_window_capacity = 0
+    input_window_limit = ordinary_bytes = 0
+    if (expanded_windows and uniform_bands and full_channel_tiles
+            and group_weight_mix and channel_tile == 32 and (not paired_geometry or split_window_work)):
+        # Keep the window's group order when its input rows are shared by two
+        # owners. Size a virtual independent tile for the same staging plan.
+        independent_bytes = planes * threads * element_size if paired_geometry else cohorts[0][4]
+        ordinary_bytes = independent_bytes - attribute_planes * threads * element_size
+        input_window_capacity, input_window_limit = cg_emit.shared_input_capacity(
+            meta["input_dim"], ordinary_bytes, threads, element_size, smem_per_sm, registers_per_sm,
+        )
+    paired_bands = cooperate_bands and threads == 64 and len(cohorts) == 1
+    if paired_bands:
+        shared_bytes = (input_fields * meta["input_dim"] * 32 + output_attr_fields * threads) * element_size
+        cohorts = [(*cohorts[0][:4], shared_bytes, *cohorts[0][5:])]
+    register_walk, register_groups, terminal_inputs = "", 0, ()
+    register_args, register_options = (), {}
+    if not shared_prefixes:
+        register_args = tables, schedule.pair_events, group_pairs, pairs, ordered_limits, leaf_members, schedule.register_direct
+        register_options = dict(
+            small_walk=small_walk, input_layout=input_layout, element_size=element_size,
+            all_register_groups=all_register_groups,
+            register_input_adjoint=register_input_adjoint or (channel_windows and not private_input_adjoint),
+            channel_windows=channel_windows, private_input_adjoint=private_input_adjoint,
+            inline_projection=(projection, meta) if inline_projection else None,
+            reverse_projection=order > 0 and inline_projection,
+            mixed_prefix=mixed_prefix or packed_step_limits, work_budget=work_budget, load_weights_on_use=load_weights_on_use,
+            split_step=split_step, forward_weight_cache=forward_weight_cache,
+            input_supports=input_supports if retire_input else None, group_weight_mix=group_weight_mix,
+            prune_prefix=prune_prefix or packed_step_limits, fold_parameter_guard=order == 1,
+            fuse_accumulation=fuse_walk, mark_input_phases=bool(input_window_limit),
+            optimize_raw_rows=(fuse_walk and private_input_adjoint
+                               and (threads == 32 or input_window_capacity or paired_bands or direct_row_fusion)),
+            early_store_budget=planes - stream_budget if stream_second and planes > stream_budget else None,
+        )
+        register_walk, register_groups, terminal_inputs = emit_register_walk(
+            *register_args, **register_options,
+        )
+    valid_windows = not (leaf_members or max_repeats or register_groups != len(ordered_groups))
+    window_tables, shared_full_band = "", False
+    if channel_windows and valid_windows:
+        window_tables, shared_full_band = cg_emit.emit_channel_windows(
+            tables, ordered_limits, owner_channels, channel_tile, meta["input_strides"],
+            direct_groups=private_input_adjoint, input_channels=meta["input_channels"], paired=paired_bands,
+        )
+    whole_bands = (expanded_windows and (wide_masks or input_window_limit > 0 or paired_geometry)
+                   and uniform_bands and full_channel_tiles and shared_full_band)
+    if channel_windows and (not valid_windows or (paired_geometry and not whole_bands)):
+        if require_register_windows:
+            return None
+        return emit_cg_layout(meta, graph, factors, limits, original_projection, right_pairs,
+                              order=order, allow_channel_windows=False, shared_memory_limit=shared_memory_limit)
+    placed = place_register_windows(
+        meta, register_walk, register_groups, terminal_inputs, register_args, register_options,
+        windows, atom_tile, cohorts, input_layout, raw_widths, scalar_factors, roots,
+        threads=threads, order=order, whole_bands=whole_bands, input_window_capacity=input_window_capacity,
+        input_window_limit=input_window_limit, ordinary_bytes=ordinary_bytes, split_window_work=split_window_work,
+        retire_input=retire_input, input_fields=input_fields, output_attr_fields=output_attr_fields,
+        window_registers=window_registers, window_register_budget=window_register_budget,
+        dense_attribute_bytes=dense_attribute_bytes, shared_residency=shared_residency,
+    )
+    register_walk, register_groups, terminal_inputs = placed.source, placed.register_groups, placed.terminal_inputs
+    cohorts, whole_bands, shared_inputs = placed.cohorts, placed.whole_bands, placed.shared_inputs
+    input_group_order, window_adjoints, window_partition = placed.input_group_order, placed.window_adjoints, placed.partition
+    paired_windows, single_warp_residency, retire_input = placed.paired_windows, placed.single_warp_residency, placed.retire_input
     if register_input_adjoint:
         constants["REGISTER_INPUT_WAVES"] = 3
     contract_walk = CONTRACT_WALK
@@ -4935,53 +5291,12 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
     if shared_inputs:
         load_inputs = ("    #pragma unroll\n"
                        "    for (int i = 0; i < INPUT_COMPONENTS; ++i) ws.dx.write(i, 0, 0);")
-    target_slices = ("REGISTER_INPUT_WAVES * resident / jobs" if register_input_adjoint
-                     else f'{"(COHORT_COUNT > 1 ? 8 : 4)" if shared_prefixes else "4"} * resident / jobs')
-    slice_limit = "cohort.max_slices"
-    if fill_staged_grid:
-        base_slices = f"(cohort.slices > {sm_count} ? cohort.slices : 64)"
-        slice_limit = ("std::min<Index>(cohort.max_slices, std::max<Index>("
-                       f"{base_slices}, (4 * resident + jobs - 1) / jobs))")
-    band_waves = "1 + (!SHARED_BAND_MASKS && (!FULL_BAND_COVERAGE || need_a || need_ra))"
-    minimum_ctas = "(resident + 2) / 3" if projected_windows else f"resident * ({band_waves})"
-    if channel_windows and not private_input_adjoint:
-        minimum_ctas = "2 * resident" if resident_blocks <= 2 else "(5 * resident + 1) / 2"
-    select_cuts = cg_emit.SELECT_CUTS.replace("$minimum_ctas", minimum_ctas) if channel_windows else (
-        f"                const int slices = std::min<Index>({slice_limit}, std::max<Index>(\n"
-        f"                    cohort.slices, {target_slices}));\n"
-    )
-    if split_register_work:
-        select_cuts = "                const int slices = split_register_work ? 2 : 1;\n"
-    if bounded_pair_scope:
-        select_cuts = select_cuts.replace("4 * resident / jobs", "resident / jobs")
-    minimum_slices = 1
-    # Limit the work per CTA as well as filling the resident grid.
-    work_per_cta = 2 * window_budget
-    narrow_bands = partition_bands and channel_tile < 32 and not paired_bands
-    if narrow_bands:
-        select_cuts += cg_emit.CHOOSE_NARROW_BANDS
-    if whole_bands or paired_bands:
-        select_cuts = "                const int slices = 1;\n"
-    elif uniform_bands and (projected_windows or direct_row_fusion) and walk_work > work_per_cta:
-        minimum_slices = (walk_work + work_per_cta - 1) // work_per_cta
-        work_cut = f"slices < {minimum_slices}"
-        if shared_adjoint_slots:
-            # Fill the last resident wave without starting another for a short atom grid.
-            extra_cut = f"""                const Index tail_ctas = jobs * {minimum_slices} % resident;
-            const bool extra_cut = tiles * {minimum_slices} < resident && tail_ctas && tail_ctas + jobs <= resident;
-"""
-            select_cuts = extra_cut + select_cuts
-            work_cut += " + extra_cut"
-        if wide_masks or direct_row_fusion:
-            work_cut = f"(jobs < 4 * resident && {work_cut})"
-        select_cuts = select_cuts.replace(
-            "tiles * (BAND_OFFSETS[slices] - BAND_OFFSETS[slices - 1]) < " + minimum_ctas,
-            f"({work_cut} || "
-            f"tiles * (BAND_OFFSETS[slices] - BAND_OFFSETS[slices - 1]) < {minimum_ctas})",
-        )
-    cohort_cuts = cg_emit.COHORT_CUTS if channel_windows else (
-        "                batch.cuts[position] = cohort.cut + (slices - 1) * (cohort.max_slices + 1);\n"
-        "                batch.channel_tiles = cohort.channel_tiles;\n"
+    select_cuts, cohort_cuts, minimum_ctas, minimum_slices, narrow_bands = cg_emit.cohort_launch_fragments(
+        windows, register_input_adjoint=register_input_adjoint, shared_prefixes=shared_prefixes,
+        fill_staged_grid=fill_staged_grid, sm_count=sm_count, resident_blocks=resident_blocks if channel_windows else 0,
+        split_register_work=split_register_work, bounded_pair_scope=pair_workspace.bounded_pair_scope,
+        partition_bands=partition_bands, paired_bands=paired_bands, whole_bands=whole_bands, uniform_bands=uniform_bands,
+        direct_row_fusion=direct_row_fusion, walk_work=walk_work, shared_adjoint_slots=shared_adjoint_slots,
     )
     root_mix_signature = ROOT_MIX_HEADER + ROOT_MIX_BASE
     root_mix_suffix = ""
@@ -5031,9 +5346,9 @@ def emit_cg_layout(meta, graph, factors, limits, projection, right_pairs, *, ord
     private_scalar = raw_weights and order == 0 and element_size == 4 and private_planes and 0 < max_repeats <= 2
     scalar_workspace = SCALAR_WORKSPACE if max_repeats else ""
     carveout = "100" if channel_windows else ("THREADS == CHANNEL_TILE ? 50 : 25" if shared_prefixes else "75")
-    if shared_prefixes and not order and dominant_work:
+    if shared_prefixes and not order and schedule.dominant_work:
         # Give the busiest cohort enough shared capacity for its planned resident work.
-        workspace_bytes = cohorts[dominant_cohort][4]
+        workspace_bytes = cohorts[schedule.dominant_cohort][4]
         resident_ctas = min(target_ctas, shared_residency(workspace_bytes))
         resident_shared = resident_ctas * (workspace_bytes + SHARED_RESERVE)
         minimum_carveout = (100 * resident_shared + smem_per_sm - 1) // smem_per_sm
@@ -5160,7 +5475,7 @@ __device__ __forceinline__ PackedJet load_packed(const PackedJet* ptr) {
             narrow_bands=narrow_bands, window_residency=window_partition and not (paired_windows or paired_bands),
         ),
         packed_layout="\n".join(packed_layout),
-        raw_pack_attributes=pack_attributes("true", raw_buckets), prefix_pack_attributes=pack_attributes("false", prefix_buckets),
+        **cg_emit.pair_launch_fragments(pair_workspace, batch_stream, batch_values, batch_partial),
         component=CUDA_COMPONENT,
         packed_loader=packed_loader,
         packed_store=packed_store,
@@ -5279,11 +5594,8 @@ __device__ __forceinline__ PackedJet load_packed(const PackedJet* ptr) {
             "stride == 32 ? __ldcs(base + c * 32) : base[c * stride]" if stream_packed else "base[c * stride]"
         ),
         packed_load=packed_load, prefix_padding_setup=prefix_padding_setup, prefix_padding_store=prefix_padding_store,
-        right_prefix_operand=RIGHT_PREFIX_OPERAND if packed_right_partials else "",
-        right_prefix_adjoint=RIGHT_PREFIX_ADJOINT if packed_right_partials else "",
-        prefix_pack_launch=launch_pack("false", prefix_buckets), prefix_grad_launch=prefix_grad_launch,
-        raw_pack_launch=launch_pack("true", raw_buckets), raw_grad_launch=raw_grad_launch,
-        transpose_attributes=transpose_attributes,
+        right_prefix_operand=RIGHT_PREFIX_OPERAND if pair_workspace.packed_right_partials else "",
+        right_prefix_adjoint=RIGHT_PREFIX_ADJOINT if pair_workspace.packed_right_partials else "",
         allocator_header='#include <c10/cuda/CUDACachingAllocator.h>\n' if overlap_batches else "",
         stream_event=CUDA_STREAM_EVENT if overlap_batches or parallel_cohorts else "",
         batch_setup=BATCH_OVERLAP_SETUP if overlap_batches else "",
@@ -5300,17 +5612,18 @@ __device__ __forceinline__ PackedJet load_packed(const PackedJet* ptr) {
         coupling_index="int16_t" if compact_couplings else "int",
         coupling_alignment=16 if compact_couplings else 4,
         pair_kernels=emit_pair_kernels(pairs, static_raw_groups, pair_rows, pair_edges,
-                                       pair_grad_rows, pair_grad_edges, meta["input_channels"], pair_users, packed_parent_partials,
+                                       pair_grad_rows, pair_grad_edges, meta["input_channels"], pair_users,
+                                       pair_workspace.packed_parent_partials,
                                        tile_products=not shared_prefixes,
                                        packed_load="load_packed<true>" if stream_double_pairs else packed_load,
-                                       value_limits=[(width + 31) // 32 * 32 for width in stored_channels]
+                                       value_limits=[(width + 31) // 32 * 32 for width in pair_workspace.stored_channels]
                                        if value_bands else ()),
         coupling_kernels=DYNAMIC_COUPLINGS, weight_projection=projection_source,
         cohorts="\n".join("    {" + ", ".join(map(str, c)) + "}," for c in cohorts) or "    {},",
     )
     if owner_plan:
         source = source.replace("dim3(tiles, launch.channel_tiles, launch.slices)", "dim3(tiles, 1, launch.slices)", 1)
-    split_pairs = order == 3 and element_size == 4 and bounded_contract and static_groups > 0
+    split_pairs = order == 3 and element_size == 4 and bounded_contract and pair_workspace.static_groups > 0
     if element_size == 4 and (large_workload or split_pairs):
         source = compact_float32_literals(source)
     if partition_bands or uniform_bands:
@@ -5408,7 +5721,7 @@ __device__ __forceinline__ PackedJet load_packed(const PackedJet* ptr) {
             and all(width == weight_channels for width in meta["path_channels"])
             and all(offset == i * weight_channels for i, offset in enumerate(meta["path_offsets"]))):
         source = cg_emit.pack_direct_weight_rows(source, element_size)
-    return _CGLayout(source, dominant_partitions * contract_tile / threads,
+    return _CGLayout(source, schedule.dominant_partitions * contract_tile / threads,
                      bool(constants["STATIC_SCOPE"]), register_input_adjoint, staged_primals,
                      2 * (pair_components + partial_count) * owner_channels * element_size)
 

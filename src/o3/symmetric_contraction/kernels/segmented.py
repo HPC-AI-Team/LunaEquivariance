@@ -3,21 +3,23 @@
 import re
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from functools import cache
 from heapq import heappop, heappush
 from itertools import accumulate
 from string import Template
+from typing import NamedTuple
 
 from ..couplings import (
     balanced_associations, cache_first_couplings, compact_right_pairs, orient_pair_families,
-    reuse_primitive_prefixes, select_bases, select_private_bases, select_reassociated_pair_basis,
+    select_bases, select_reassociated_pair_basis,
 )
 from .cg_emit import (
-    ATTRIBUTE_SPAN, ENTER, FIRST_PAIR_ADJOINT_SLOTS, LEAVE, PREPARE_VALUES, SCAN_ATTRIBUTE_SPAN, group_kernels,
+    ATTRIBUTE_SPAN, FIRST_PAIR_ADJOINT_SLOTS, PREPARE_VALUES, SCAN_ATTRIBUTE_SPAN, group_kernels,
     projection_constant_bytes, rewrite_retained_operands, segmented_input_order,
     shard_projected_backward, share_reverse_attribute_state,
     specialize_attribute_output, specialize_initialization,
-    specialize_launch, topological_lifetimes, use_contiguous_weight_rows, value_projection_kernel,
+    specialize_launch, use_contiguous_weight_rows, value_projection_kernel,
     weight_projection_kernel,
 )
 from .utils import (
@@ -1402,72 +1404,6 @@ def plan_second_workspace(meta, definitions, work, coverage, threads, shared_byt
     return retained, ()
 
 
-def private_weight_fields(roots, projection):
-    offsets = tuple(dict.fromkeys(root[1] for root in roots))
-    if projection is None:
-        return len(offsets), len(offsets)
-    rows = [projection[0][offset] for offset in offsets]
-    uses = Counter(source for row in rows for source, _ in row)
-    active = peak = len(uses)
-    for row in rows:
-        if len(row) == 1 and row[0][1] == 1.:
-            continue
-        active += 1
-        peak = max(peak, active)
-        for source, _ in row:
-            uses[source] -= 1
-            active -= uses[source] == 0
-    return active, peak
-
-
-def private_scope_work(plan, layout, projection, channel_tile, raw_widths=(), channels=0, setup=0):
-    work, widths = plan[:2]
-    if raw_widths:
-        from .cg_emit import private_cg_work
-
-        groups, nodes, roots = (layout[key] for key in ("CG_GROUPS", "CG_NODES", "CG_ROOTS"))
-        rows, edges = layout["CG_ROWS"], layout["CG_EDGES"]
-        group_rows = (sum(work) > 2 * TERMS_PER_SLICE or
-                      channel_tile_work(work, widths, channel_tile) >= TERMS_PER_SLICE * ((channels + channel_tile - 1) // channel_tile))
-        work = [setup + private_cg_work(nodes[n0:n1], roots[p0:p1], rows, edges, raw_widths, group_rows)
-                for n0, n1, p0, p1 in groups]
-    score = channel_tile_work(work, widths, channel_tile)
-    roots = layout["CG_ROOTS"]
-    for width, (_, _, first, last) in zip(widths, layout["CG_GROUPS"], strict=True):
-        limits = {offset: limit for _, offset, limit, _, _ in roots[first:last]}
-        if projection is not None:
-            weights, support = projection
-            rows = {offset: weights[offset] for offset in limits}
-            terms = sum(len(row) for offset, row in rows.items() if row != ((offset, 1.),))
-            score += terms * ((width + channel_tile - 1) // channel_tile)
-            limits = {source: support[source] for row in rows.values() for source, _ in row}
-        score += sum((limit + channel_tile - 1) // channel_tile for limit in limits.values())
-    return score
-
-
-def private_basis_candidates(cg_meta, paths, limits, offsets, factors, channel_tile):
-    current = cg_meta["cg_dag"]
-    roots = {root["selected_basis_id"]: root for root in current["roots"]}
-    dtype = cg_meta.get("source_dtype", "float64")
-    choices = select_private_bases(
-        dict(current, roots=tuple(roots[basis] for basis in paths)), factors, limits,
-        cg_meta["input_dim"], dtype, channel_tile)
-    for i, selected in enumerate(choices):
-        if selected is None or len(selected.weights) != len(paths):
-            if i == 0:
-                # A one-dimensional polynomial space needs only a reorientation.
-                oriented = reuse_primitive_prefixes(current, limits, channel_tile, dtype)
-                yield None if oriented is current else (dict(cg_meta, cg_dag=oriented), limits, factors, None)
-            continue
-        graph = dict(selected.graph, roots=tuple(
-            dict(root, selected_basis_id=basis) for basis, root in zip(paths, selected.graph["roots"], strict=True)))
-        support = {basis: selected.limits[i] for i, basis in enumerate(paths)}
-        factor_table = {basis: selected.factors[i] for i, basis in enumerate(paths)}
-        weights = {offsets[basis]: tuple((offsets[old], weight) for old, weight in row)
-                   for basis, row in zip(paths, selected.weights, strict=True)}
-        yield dict(cg_meta, cg_dag=graph), support, factor_table, (weights, {offsets[i]: limits[i] for i in paths})
-
-
 def prepare_paired_basis(basis, meta, remap_roots):
     inputs, channels = meta["input_dim"], meta["channels"]
     graph, pairs = compact_right_pairs(basis.graph, basis.pairs, inputs)
@@ -1488,6 +1424,521 @@ def prefer_cached_basis(meta, current, alternate):
 
     before, after = (price(basis) for basis in (current, alternate))
     return alternate if after[0] < before[0] and all(a <= b for a, b in zip(after[1:], before[1:])) else current
+
+
+class SegmentedTopology(NamedTuple):
+    cg_meta: dict
+    basis_paths: tuple
+    weight_paths: tuple
+    offsets: tuple
+    limits: dict
+    root_factors: dict
+    pairs: dict | None
+    projection: bool
+    mixed_pair_windows: bool
+    cohort_candidate: bool
+
+
+def select_segmented_topology(
+    preparation, basis_paths, weight_paths, offsets, limits, *, stage, throughput, allow_recoupling,
+    terminal_cohorts, short_scope, recouple_cubic, projection, uniform_channels, shared_limit, planes, large_first,
+):
+    """Select and cache the CG basis before planning its execution windows."""
+    cache = preparation.topologies
+    key = stage, throughput, allow_recoupling, terminal_cohorts, short_scope, recouple_cubic
+    if key in cache:
+        return cache[key]
+
+    meta = preparation.meta
+    forward = stage == "forward"
+    second = stage == "double_backward"
+    adaptive_second = second and recouple_cubic
+    element_size = meta.get("element_size", 4)
+    channels = meta["channels"]
+    pairs = None
+    mixed_pair_windows = False
+    cohort_candidate = False
+    graph, root_factors = preparation.factored
+    if not projection and allow_recoupling and not short_scope:
+        minimum_degree = 3 if recouple_cubic else 4
+        recoupled = preparation.recouple(
+            limits, minimum_degree=minimum_degree,
+            work_budget=85 if recouple_cubic else 80,
+        )
+        if recoupled is not None:
+            alternative = None
+            # Reserve space for one raw input tile and the widest angular
+            # input when selecting additional compact derivative trees.
+            wide_associations = throughput
+            if second:
+                component_budget = (shared_limit // (32 * element_size) - planes) // 4
+                largest_input = max(node["irrep_dim"] for node in graph["nodes"]
+                                    if node["kind"] == "input")
+                paired_prefixes = any(root["degree"] - len(root_factors[root["selected_basis_id"]][0]) >= 5
+                                      for root in graph["roots"])
+                wide_associations = paired_prefixes and component_budget >= largest_input
+            mixed_pair_windows = second and not (uniform_channels or adaptive_second or wide_associations)
+            if stage == "backward" and recouple_cubic:
+                recoupled = select_reassociated_pair_basis(recoupled, graph, root_factors, limits, meta["input_dim"])
+            else:
+                recoupled, alternatives = balanced_associations(
+                    recoupled, graph, root_factors, limits, meta["input_dim"],
+                    budget=8 if wide_associations else 4,
+                    diverse=wide_associations, paired_prefix=wide_associations,
+                    paired_chains=wide_associations,
+                    minimum_degree=minimum_degree if adaptive_second else 4)
+                cost_power = 1.1
+                if wide_associations:
+                    path_work = len(graph["roots"]) * meta["input_dim"]
+                    large_projection = path_work >= 20 * TERMS_PER_SLICE
+                    cost_power = 1.7 if not second or large_projection else 1.45
+                    cohort_candidate = second and not uniform_channels and large_projection
+                account_alternative_uses = (forward or large_first) and wide_associations and path_work >= 40 * TERMS_PER_SLICE
+                power = 1.0 if account_alternative_uses else cost_power
+                powers = (power, 2.25) if forward and recouple_cubic and wide_associations else (power,)
+                recoupled, *choices = select_bases(
+                    recoupled, graph, root_factors, limits, meta["input_dim"], cost_powers=powers,
+                    cost_cap=64, alternatives=alternatives, account_alternative_uses=account_alternative_uses,
+                    prune_roundoff=forward and element_size == 4, terminal_cohorts=terminal_cohorts)
+                if choices:
+                    alternative, = choices
+            if stage != "backward":
+                recoupled = prepare_paired_basis(recoupled, meta, forward)
+                if alternative is not None:
+                    alternate = prepare_paired_basis(alternative, meta, forward)
+                    recoupled = prefer_cached_basis(meta, recoupled, alternate)
+            graph, cached = recoupled.graph, recoupled.pairs
+            root_factors = recoupled.factors
+            limits, weight_paths = recoupled.limits, recoupled.weights
+            if second and not wide_associations:
+                graph, weight_paths = orient_pair_families(graph, weight_paths, limits, meta["input_dim"])
+            basis_paths = tuple(limits)
+            offsets = tuple(basis * channels for basis in limits)
+            projection = True
+            pairs = {meta["input_dim"] + pair.offset: pair for pair in cached}
+    cg_meta = dict(meta, cg_dag=graph)
+    topology = SegmentedTopology(
+        cg_meta, basis_paths, weight_paths, offsets, limits, root_factors, pairs, projection,
+        mixed_pair_windows, cohort_candidate)
+    cache[key] = topology
+    return topology
+
+
+@dataclass(frozen=True)
+class SegmentedWindowBudget:
+    channel_tile: int
+    planes: int
+    shared_limit: int
+    adaptive_second: bool
+    extend_second: bool
+    wide_second: bool
+    wide_cta: bool
+    wide_first: bool
+    wide_projected_scope: bool
+    packed_reverse: bool
+    staged_threads: int
+
+
+def plan_segmented_windows(
+    meta, topology, budget, *, stage, throughput, requested_threads, retain_features,
+    prefix_intervals, recouple_cubic, short_backward, large_first, terminal_affinity,
+):
+    """Choose the execution windows and CTA residency for one CG topology."""
+    (cg_meta, basis_paths, _, offsets, limits, _, pairs, projection, mixed_pair_windows, _) = topology
+    channel_tile = budget.channel_tile
+    channels = meta["channels"]
+    channel_tiles = (channels + channel_tile - 1) // channel_tile
+    planes, shared_limit = budget.planes, budget.shared_limit
+    element_size = meta.get("element_size", 4)
+    words_per_element = element_size // 4
+    shared_per_sm = meta.get("shared_memory_per_multiprocessor", 96 * 1024)
+    attributes = meta["num_elements"]
+    forward = stage == "forward"
+    second = stage == "double_backward"
+    wide_reverse = not forward and attributes > 32
+    adaptive_second = budget.adaptive_second
+    extend_second, wide_second = budget.extend_second, budget.wide_second
+    wide_cta, wide_first = budget.wide_cta, budget.wide_first
+    wide_projected_scope, packed_reverse = budget.wide_projected_scope, budget.packed_reverse
+    staged_threads = budget.staged_threads
+    cg_plan, threads = None, requested_threads
+
+    support_budget = FIRST_REVERSE_SPLIT_WORK if stage == "backward" else 0
+    dependencies = None
+    if extend_second:
+        graph = cg_meta["cg_dag"]
+        roots = {root["selected_basis_id"]: root for root in graph["roots"]}
+        dependencies = window_dependencies(graph["nodes"], roots, pairs)
+        minimum_width = widest_window_path(graph["nodes"], *dependencies)
+
+    def plan_windows(capacity, root_capacity=64, scope_work_limit=support_budget):
+        layout = dict(pairs=pairs, depth_first=not second, root_capacity=root_capacity,
+                      pack_families=wide_projected_scope, scope_work_limit=scope_work_limit,
+                      support_tile=channel_tile if scope_work_limit else 1, dependencies=dependencies,
+                      weighted_support=forward)
+        plan = make_plan(cg_meta, basis_paths, offsets, limits, capacity,
+                         terminal_affinity=terminal_affinity or mixed_pair_windows, **layout)
+        if mixed_pair_windows and plan and not sparse_channel_windows(
+                *plan[:2], channel_tile, channel_tiles, refine=plan[4]):
+            plan = make_plan(cg_meta, basis_paths, offsets, limits, capacity,
+                             terminal_affinity=terminal_affinity, **layout)
+        return plan
+
+    jet_planes = {"forward": 1, "backward": 2, "double_backward": 4}[stage]
+    first_planes = first_reverse_fields(meta, pairs)
+    live_planes = planes
+    compact_first = stage == "backward" and not retain_features
+    if large_first or compact_first:
+        # Budget room for the wide attribute scan when the full
+        # workspace and an angular operand fit at the target residency.
+        widest = max(node["irrep_dim"] for node in cg_meta["cg_dag"]["nodes"] if node["kind"] == "input")
+        if large_first or not wide_reverse or (planes + jet_planes * widest) * 32 * element_size > shared_limit:
+            live_planes = first_planes
+    register_windows = False
+    if stage == "backward" and projection and (recouple_cubic or wide_first):
+        graph = cg_meta["cg_dag"]
+        roots = {root["selected_basis_id"]: root for root in graph["roots"]}
+        dependencies = window_dependencies(graph["nodes"], roots, pairs)
+        widest = widest_window_path(graph["nodes"], *dependencies)
+        available = (shared_memory_budget(meta, 3) // (32 * element_size) - live_planes) // jet_planes
+        register_windows = widest > available
+        if register_windows:
+            live_planes = first_planes
+    plans = []
+    sizes = ((requested_threads,) if throughput else (128, 64, 32)) if forward else (64, 32)
+    if wide_cta:
+        sizes = (32, 64, 128, 256)
+    elif (adaptive_second and not wide_second) or short_backward:
+        sizes = (128, 64, 32)
+    residency = (8, 6, 5, 4, 3, 2) if wide_second or register_windows else (8, 6, 5, 4, 3)
+    jet_words = jet_planes * (words_per_element if register_windows or extend_second else 1)
+    # A larger budget can produce a more expensive CG partition.
+    budgets = dict.fromkeys((resident, shared_memory_budget(meta, resident, opt_in=opt_in))
+                            for opt_in in (False, True) for resident in residency)
+    for size in sizes:
+        for resident, budget in budgets:
+            if adaptive_second or register_windows:
+                # Budget persistent shared planes and register-resident CG jets separately.
+                min_planes = live_planes - meta["input_dim"] if wide_second and pairs else live_planes
+                shared_planes = min(live_planes, budget // (size * element_size))
+                if shared_planes < min_planes:
+                    continue
+                registers = meta.get("regs_per_multiprocessor", 64 * 1024) // (size * resident)
+                register_budget = min(255, registers) - 40
+                capacity = register_budget // jet_words
+                if extend_second:
+                    # Reserve registers for inputs that cannot fit the shared tile at all.
+                    shared_capacity = shared_limit // (size * element_size)
+                    reload_words = max(0, live_planes - shared_capacity) * words_per_element
+                    budgeted = (register_budget - reload_words) // jet_words
+                    capacity = min(capacity, max(minimum_width, budgeted))
+            else:
+                capacity = (budget // (size * element_size) - live_planes) // jet_planes
+            if capacity <= 0:
+                continue
+            register_limited = wide_first and register_windows and widest > capacity
+            if register_limited:
+                # Bound the nominal register excess by the space left in both launch modes.
+                field_bytes = size * element_size
+                dense_fields = budget // field_bytes - shared_planes
+                value_fields = shared_memory_budget(meta, resident + 1) // field_bytes - shared_planes + attributes
+                if (widest - capacity) * jet_planes > min(dense_fields, value_fields):
+                    continue
+            plan = plan_windows(widest if register_limited else capacity)
+            if plan is None:
+                continue
+            work, _, aux, _, _ = plan
+            if not (adaptive_second or register_windows):
+                shared_planes = live_planes + jet_planes * aux
+            block_bytes = shared_planes * size * element_size + SHARED_RESERVE
+            active_blocks = shared_per_sm // block_bytes
+            if adaptive_second or register_windows:
+                active_blocks = min(resident, active_blocks)
+            active_warps = min(TARGET_WARPS, (size // 32) * active_blocks)
+            # Fewer occupied warps can only pay if that tile avoids enough repeated CG work.
+            uncached = 4 * (planes - shared_planes) if wide_second else 0
+            score = (sum(work) + 16 * len(work) + uncached) / active_warps
+            plans.append((score, size, capacity, plan, register_limited))
+    if plans:
+        _, threads, capacity, cg_plan, register_limited = min(plans, key=lambda proposal: proposal[0])
+        if not register_limited and (forward or pairs or (stage == "backward" and sum(cg_plan[0]) >= 150_000)):
+            components = (4 if prefix_intervals or large_first else 2) * capacity
+            if wide_projected_scope:
+                # The forward transient prefixes occupy registers.
+                registers = meta.get("regs_per_multiprocessor", 64 * 1024)
+                register_components = min(255, registers // (16 * 32)) - 32
+                components = max(components, register_components)
+            wider = plan_windows(components, root_capacity=96 if prefix_intervals else 64)
+            if forward or (wider is not None and (not pairs or sum(wider[0]) * 7 < sum(cg_plan[0]) * 6)):
+                cg_plan = wider
+            if stage == "backward" and pairs and components == 2 * capacity:
+                window_work = sum(cg_plan[0])
+                if window_work < FIRST_REVERSE_SPLIT_WORK:
+                    extended = plan_windows(4 * capacity)
+                    if extended is not None and sum(extended[0]) + TERMS_PER_SLICE <= window_work:
+                        cg_plan = extended
+        if (stage == "backward" and not register_limited and pairs and first_reverse_partitions(sum(cg_plan[0]))
+                and len(set(limits.values())) > 1):
+            # Compare support at the chosen live footprint and respect each TU's code budget.
+            unit_budget = 3 * FIRST_REVERSE_UNIT_WORK
+            aligned = plan_windows(cg_plan[2], scope_work_limit=FIRST_REVERSE_MAX_UNITS * unit_budget)
+            if aligned is not None and aligned[4]:
+                count = min(len(aligned[0]), first_reverse_partitions(sum(aligned[0])))
+                if count:
+                    boundary = balanced_cuts(aligned[0], count)[-count - 1:]
+                    if (all(sum(aligned[0][a:b]) <= unit_budget for a, b in zip(boundary, boundary[1:]))
+                            and channel_tile_work(*aligned[:2], channel_tile)
+                            < channel_tile_work(*cg_plan[:2], channel_tile)):
+                        cg_plan = aligned
+    if packed_reverse:
+        cg_plan = make_plan(
+            cg_meta, basis_paths, offsets, limits, 48, pairs=pairs,
+            depth_first=False, fit_longest_path=True, terminal_affinity=True, pack_families=True,
+        )
+        threads = staged_threads
+    long_scope = False
+    if cg_plan is None and second and planes * 32 * element_size <= shared_limit:
+        threads = 32
+        capacity = max(1, (shared_limit // (threads * element_size) - planes) // jet_planes)
+        cg_plan = make_plan(cg_meta, basis_paths, offsets, limits, capacity, pairs=pairs,
+                           depth_first=False, fit_longest_path=True, support_tile=channel_tile)
+        long_scope = cg_plan is not None
+        if long_scope and pairs:
+            # Sequential branches can share a window without overlapping their live jets.
+            wider = make_plan(cg_meta, basis_paths, offsets, limits, 3 * cg_plan[2] // 2,
+                              pairs=pairs, depth_first=False, fit_longest_path=True, support_tile=channel_tile)
+            if (wider is not None
+                    and 8 * channel_tile_work(*wider[:2], channel_tile)
+                    <= 7 * channel_tile_work(*cg_plan[:2], channel_tile)):
+                before = reverse_window_pressure(cg_plan, pairs, channel_tile)
+                after = reverse_window_pressure(wider, pairs, channel_tile)
+                if all(new <= old for old, new in zip(before, after, strict=True)):
+                    cg_plan = wider
+    return cg_plan, threads, long_scope, plan_windows
+
+
+def split_segmented_values(
+    preparation, plan_windows, cg_plan, threads, *, channel_tile, long_scope, source_limit,
+    allow_recoupling, throughput, requested_threads, prefix_intervals, grouped_geometry,
+    terminal_cohorts, pipeline_weights, recouple_cubic, stage, pairs, limits,
+):
+    """Render bounded forward windows when the value source exceeds its code budget."""
+    metadata = preparation.meta
+    channels = metadata["channels"]
+    element_size = metadata.get("element_size", 4)
+    work, group_limits, aux_components, tables, aligned_channels = cg_plan
+    total_work = sum(work)
+    # Bound each device translation unit once the emitted graph is large.
+    source_budget = 48 * TERMS_PER_SLICE
+    if total_work >= source_limit * source_budget and len(work) >= 12:
+        from .forward import pack_for_windows, reuse_forward_families, split_forward
+
+        if not aligned_channels and len(set(limits.values())) > 1:
+            # Leave room at the compilation boundary for one indivisible window.
+            budget = ((total_work + source_budget - 1) // source_budget) * source_budget
+            aligned = plan_windows(aux_components, scope_work_limit=budget + max(work) + 1)
+            if (aligned is not None and aligned[4]
+                    and channel_tile_work(*aligned[:2], channel_tile)
+                    < channel_tile_work(work, group_limits, channel_tile)):
+                work, group_limits, aux_components, tables, aligned_channels = aligned
+                total_work = sum(work)
+        total_slices = (total_work + TERMS_PER_SLICE - 1) // TERMS_PER_SLICE
+        shared_cache = pack_for_windows(tables, pairs, total_slices, channels, channel_tile)
+        count = min(16, len(work), (total_work + source_budget - 1) // source_budget)
+        bounds = balanced_cuts(work, count)[-count - 1:]
+        cache_width = ((max(group_limits) + channel_tile - 1) // channel_tile) * channel_tile
+        cache_width = cache_width if 0 < cache_width < channels else 0
+        tables = reuse_forward_families(
+            tables, pairs, shared_cache, work, bounds, TERMS_PER_SLICE, balanced_cuts)
+        windows = (work, group_limits, aux_components, tables, aligned_channels), threads, long_scope
+        launch_geometry = [None] * count
+        sources = tuple(make_segmented_source(
+            preparation, stage=stage, partition=(i, count, lo, hi), allow_recoupling=allow_recoupling, throughput=throughput,
+            requested_threads=requested_threads, prefix_intervals=prefix_intervals,
+            window_plan=windows, forward_cache=shared_cache, cache_channels=cache_width,
+            grouped_geometry=grouped_geometry, terminal_cohorts=terminal_cohorts,
+            pipeline_weights=pipeline_weights, recouple_cubic=recouple_cubic,
+            partition_launches=launch_geometry)
+            for i, (lo, hi) in enumerate(zip(bounds, bounds[1:])))
+        return split_forward(sources, hot=any(shared_cache), geometry=launch_geometry,
+                             element_type="double" if element_size == 8 else "float")
+    return None
+
+
+def split_segmented_derivatives(
+    preparation, cg_plan, threads, pieces, *, channel_tile, channel_tiles, long_scope, stage, allow_recoupling,
+    throughput, requested_threads, terminal_cohorts, recouple_cubic, staged_geometry, large_first, unit_work_limit,
+    packed_reverse, staged_reverse, projection, basis_width,
+):
+    """Render independent derivative windows and their shared launch wrapper."""
+    meta = preparation.meta
+    element_size = meta.get("element_size", 4)
+    default_shared = meta.get("shared_memory_per_block", DEFAULT_BLOCK_SHARED_BYTES)
+    attributes = meta["num_elements"]
+    second = stage == "double_backward"
+    work, group_limits = cg_plan[:2]
+    if large_first:
+        pieces = min(pieces, len(work))
+    bounds = balanced_cuts(work, pieces)[-pieces - 1:]
+    if large_first and any(sum(work[a:b]) > unit_work_limit for a, b in zip(bounds, bounds[1:])):
+        return None
+
+    windows = cg_plan, threads, long_scope
+    first_launches = [None] * pieces if stage == "backward" else None
+    sources = tuple(make_segmented_source(
+        preparation, stage=stage, partition=(i, pieces, lo, hi), allow_recoupling=allow_recoupling, throughput=throughput,
+        requested_threads=requested_threads, window_plan=windows,
+        terminal_cohorts=terminal_cohorts,
+        recouple_cubic=recouple_cubic, staged_geometry=staged_geometry, partition_launches=first_launches)
+        for i, (lo, hi) in enumerate(zip(bounds, bounds[1:])))
+    if any(source is None for source in sources):
+        return None
+    costs = max_rows = None
+    window_floors = None
+    if packed_reverse:
+        costs = tuple(sum(work[a:b]) for a, b in zip(bounds, bounds[1:]))
+        largest_row = max(meta["input_size"], meta["output_dim"], attributes, basis_width)
+        memory_budget = max(128 * 1024 * 1024, 4 * meta.get("l2_cache_bytes", 0))
+        max_rows = INDEX_HEADROOM // largest_row
+        if staged_reverse:
+            max_rows = min(max_rows, 65535 * (threads // channel_tile))
+        else:
+            max_rows = min(max_rows, max(1, memory_budget // (2 * element_size * basis_width)))
+    elif second and not long_scope:
+        # A partition's global channel tiles can leave many narrow groups idle.
+        window_floors = []
+        for first, last in zip(bounds, bounds[1:]):
+            sizes = work[first:last]
+            active = channel_tile_work(sizes, group_limits[first:last], channel_tile)
+            dense = max(1, sum(sizes) * channel_tiles)
+            floor = max(4, (16 * active + dense - 1) // dense)
+            tiles = (max(group_limits[first:last]) + channel_tile - 1) // channel_tile
+            window_floors.append((floor, tiles if tiles < channel_tiles else None))
+    return split_cg(sources, projection=projection, stage=stage,
+                    attribute_variants=not packed_reverse and stage != "backward",
+                    min_grid_waves=(32 + pieces - 1) // pieces if long_scope else 0,
+                    register_costs=costs, max_rows=max_rows, staged_weights=staged_reverse,
+                    default_shared=default_shared, window_floors=window_floors,
+                    first_launches=first_launches, element_type="double" if element_size == 8 else "float")
+
+
+def render_weight_projection(
+    source, meta, weight_paths, limits, *, projection, forward, throughput, value_projection, attribute_tile,
+    host_binding, wide_second, projected_first, register_second, staged_reverse, packed_reverse,
+):
+    """Render the weight projection, its caller buffers, and gradient writeback."""
+    channels = meta["channels"]
+    projection_source = prepare = finalize = ""
+    if projection:
+        if wide_second and host_binding and not packed_reverse:
+            # Unprojection writes every compact original weight slot.
+            source = (source.replace(
+                "if (need_weights) sw = at::zeros_like(weights);",
+                "if (need_weights) sw = at::empty_like(weights);", 1,
+            ).replace(
+                "    } else {\n        if (sx.defined()) sx.zero_();",
+                "    } else {\n        if (sw.defined()) sw.zero_();\n        if (sx.defined()) sx.zero_();", 1,
+            ))
+        if forward and (throughput or value_projection):
+            initialize_output = bool(attribute_tile or value_projection)
+            projection_source = value_projection_kernel(meta, weight_paths, limits, initialize_output=initialize_output)
+            prepare = PREPARE_VALUES
+            if initialize_output:
+                prepare = prepare.replace(
+                    "weights.data_ptr<Element>(), destination);",
+                    "weights.data_ptr<Element>(), destination,\n"
+                    "            sg.data_ptr<Element>(), slices > 1 ? nodes * OUTPUT_SIZE : 0);", 1)
+        else:
+            projection_source = weight_projection_kernel(
+                meta, weight_paths, limits, initialize_input=projected_first, compact=register_second)
+            prepare, finalize = PROJECTION_PREPARE, PROJECTION_FINALIZE
+            if projected_first:
+                prepare = prepare.replace(
+                    "contraction_sw, nullptr, 1);",
+                    "contraction_sw, nullptr, 1,\n"
+                    "            need_x ? sx.data_ptr<Element>() : nullptr, need_x && slices > 1 ? nodes * Index(INPUT_SIZE) : 0);",
+                    1,
+                )
+                source = (source.replace(
+                    "        if (slices > 1) {\n"
+                    "            if (sx.defined()) sx.zero_();\n"
+                    "            if (sg.defined()) sg.zero_();\n"
+                    "        }\n",
+                    "        if (slices > 1 && sg.defined()) sg.zero_();\n", 1,
+                ))
+                contiguous = (all(width == channels for width in meta["path_channels"])
+                              and all(offset == i * channels for i, offset in enumerate(meta["path_offsets"]))
+                              and all(limits[basis] == channels for basis in range(len(weight_paths))))
+                # Leave room in constant memory for other lookup tables.
+                if contiguous and projection_constant_bytes(meta, weight_paths) <= 48 * 1024:
+                    projection_source = use_contiguous_weight_rows(projection_source)
+                    source = (source.replace(
+                        "if (need_weights) sw = at::zeros_like(weights);",
+                        "if (need_weights) sw = nodes ? at::empty_like(weights) : at::zeros_like(weights);", 1,
+                    ))
+            if staged_reverse:
+                # Retain the ordinary projection planes for attribute gradients.
+                projection_source = projection_source.replace(
+                    "if (bw) projected[2 * BASIS_WEIGHT_SIZE + index] = second;",
+                    "reinterpret_cast<float2*>(projected + 2 * BASIS_WEIGHT_SIZE)[index] = {value, direction};",
+                    1,
+                )
+                prepare = prepare.replace("at::empty({2, BASIS_WEIGHT_SIZE}", "at::empty({4, BASIS_WEIGHT_SIZE}", 1)
+            elif packed_reverse:
+                from .double_backward import PACK_WEIGHT_JETS
+
+                projection_source += PACK_WEIGHT_JETS
+                prepare = prepare.replace(
+                    "        auto projected = at::empty({2, BASIS_WEIGHT_SIZE}, weights.options());",
+                    """        const Index mixed_count = nodes * (BASIS_WEIGHT_SIZE / NUM_ELEMENTS);
+        auto projected = at::empty({2 * (BASIS_WEIGHT_SIZE + mixed_count)}, weights.options());"""
+                ) + """        auto* mixed = reinterpret_cast<float2*>(projected_ptr + 2 * BASIS_WEIGHT_SIZE);
+        pack_weight_jets<<<std::min<Index>((mixed_count + 255) / 256, 65535), 256, 0, stream>>>(
+            attrs.data_ptr<Element>(), ra_ptr, projected_ptr, contraction_rw, mixed, mixed_count);
+"""
+    return source, projection_source, prepare, finalize
+
+
+def trim_attribute_workspace(
+    source, definitions, full_bytes, *, input_dim, output_dim, attrs_bytes, plane_bytes,
+    register_first_adjoint, adjoint_registers, pair_planes, host_binding, shared_per_sm, l1_blocks,
+):
+    """Emit the smaller workspace for calls that skip attribute gradients."""
+    value_bytes = full_bytes - attrs_bytes
+    value_storage = str(value_bytes)
+    if register_first_adjoint:
+        value_bytes = (2 * input_dim - adjoint_registers + output_dim + pair_planes) * plane_bytes
+        tail = f" + {pair_planes}" if pair_planes else ""
+        value_storage = (f"(2 * INPUT_COMPONENTS - {adjoint_registers} "
+                         f"+ OUTPUT_COMPONENTS{tail}) * THREADS * sizeof(Element)")
+    if 0 < value_bytes and shared_per_sm // (value_bytes + SHARED_RESERVE) > shared_per_sm // (full_bytes + SHARED_RESERVE):
+        if pair_planes:
+            # Pair adjoints are live even when the attribute gradient is absent.
+            pair_anchor = r"(volatile Element\* pair_workspace = [^\n]+) \+ NUM_ELEMENTS(\) \* THREADS;)"
+            attribute_anchor = r"(const Plane attr_sum\{[^\n]+)(\) \* THREADS\};)"
+            source, moved = re.subn(pair_anchor, r"\1\2", source)
+            assert moved == definitions.count("volatile Element* pair_workspace = ")
+            source, moved = re.subn(attribute_anchor, rf"\g<1> + {pair_planes}\2", source)
+            assert moved > 0
+        source = source.replace(
+            f"constexpr int SHARED_BYTES = {full_bytes};",
+            f"constexpr int SHARED_BYTES = {full_bytes};\n"
+            f"constexpr int VALUE_SHARED_BYTES = {value_storage};", 1)
+        if host_binding:
+            source = source.replace(
+                "Element* sa, Element* sg, Index nodes\n) {",
+                "Element* sa_arg, Element* sg, Index nodes\n) {\n"
+                "    auto* sa = WithAttributes ? sa_arg : nullptr;", 1)
+            source = compact_attribute_launch(source)
+            # Keep room for L1 when the value tile can meet its launch bound
+            # with half the shared capacity. The dense entry keeps its budget.
+            if l1_blocks is not None and 2 * l1_blocks * (value_bytes + SHARED_RESERVE) <= shared_per_sm:
+                source = source.replace(
+                    "contract<false>, cudaFuncAttributePreferredSharedMemoryCarveout,\n"
+                    "                                       cudaSharedmemCarveoutMaxShared",
+                    "contract<false>, cudaFuncAttributePreferredSharedMemoryCarveout,\n"
+                    "                                       50", 1)
+    return source
 
 
 def make_segmented_source(preparation, *,
@@ -1606,79 +2057,14 @@ def make_segmented_source(preparation, *,
     wide_second = partial_second or extend_second
     if wide_second:
         shared_limit = shared_memory_budget(meta, 2)
-    cg_plan = None
-    topology_cache = preparation.topologies
-    topology_key = stage, throughput, allow_recoupling, terminal_cohorts, short_scope, recouple_cubic
-    if topology_key in topology_cache:
-        (cg_meta, basis_paths, weight_paths, offsets, limits, root_factors, pairs, projection,
-         mixed_pair_windows, cohort_candidate) = (
-            topology_cache[topology_key])
-    else:
-        pairs = None
-        mixed_pair_windows = False
-        cohort_candidate = False
-        graph, root_factors = preparation.factored
-        if not projection and allow_recoupling and not short_scope:
-            minimum_degree = 3 if recouple_cubic else 4
-            recoupled = preparation.recouple(
-                limits, minimum_degree=minimum_degree,
-                work_budget=85 if recouple_cubic else 80,
-            )
-            if recoupled is not None:
-                alternative = None
-                # Reserve space for one raw input tile and the widest angular
-                # input when selecting additional compact derivative trees.
-                wide_associations = throughput
-                if second:
-                    component_budget = (shared_limit // (32 * element_size) - planes) // 4
-                    largest_input = max(node["irrep_dim"] for node in graph["nodes"]
-                                        if node["kind"] == "input")
-                    paired_prefixes = any(root["degree"] - len(root_factors[root["selected_basis_id"]][0]) >= 5
-                                          for root in graph["roots"])
-                    wide_associations = paired_prefixes and component_budget >= largest_input
-                mixed_pair_windows = second and not (uniform_channels or adaptive_second or wide_associations)
-                if stage == "backward" and recouple_cubic:
-                    recoupled = select_reassociated_pair_basis(recoupled, graph, root_factors, limits, meta["input_dim"])
-                else:
-                    recoupled, alternatives = balanced_associations(
-                        recoupled, graph, root_factors, limits, meta["input_dim"],
-                        budget=8 if wide_associations else 4,
-                        diverse=wide_associations, paired_prefix=wide_associations,
-                        paired_chains=wide_associations,
-                        minimum_degree=minimum_degree if adaptive_second else 4)
-                    cost_power = 1.1
-                    if wide_associations:
-                        path_work = len(graph["roots"]) * meta["input_dim"]
-                        large_projection = path_work >= 20 * TERMS_PER_SLICE
-                        cost_power = 1.7 if not second or large_projection else 1.45
-                        cohort_candidate = second and not uniform_channels and large_projection
-                    account_alternative_uses = (forward or large_first) and wide_associations and path_work >= 40 * TERMS_PER_SLICE
-                    power = 1.0 if account_alternative_uses else cost_power
-                    powers = (power, 2.25) if forward and recouple_cubic and wide_associations else (power,)
-                    recoupled, *choices = select_bases(
-                        recoupled, graph, root_factors, limits, meta["input_dim"], cost_powers=powers,
-                        cost_cap=64, alternatives=alternatives, account_alternative_uses=account_alternative_uses,
-                        prune_roundoff=forward and element_size == 4, terminal_cohorts=terminal_cohorts)
-                    if choices:
-                        alternative, = choices
-                if stage != "backward":
-                    recoupled = prepare_paired_basis(recoupled, meta, forward)
-                    if alternative is not None:
-                        alternate = prepare_paired_basis(alternative, meta, forward)
-                        recoupled = prefer_cached_basis(meta, recoupled, alternate)
-                graph, cached = recoupled.graph, recoupled.pairs
-                root_factors = recoupled.factors
-                limits, weight_paths = recoupled.limits, recoupled.weights
-                if second and not wide_associations:
-                    graph, weight_paths = orient_pair_families(graph, weight_paths, limits, meta["input_dim"])
-                basis_paths = tuple(limits)
-                offsets = tuple(basis * channels for basis in limits)
-                projection = True
-                pairs = {meta["input_dim"] + pair.offset: pair for pair in cached}
-        cg_meta = dict(meta, cg_dag=graph)
-        topology_cache[topology_key] = (
-            cg_meta, basis_paths, weight_paths, offsets, limits, root_factors, pairs, projection,
-            mixed_pair_windows, cohort_candidate)
+    topology = select_segmented_topology(
+        preparation, basis_paths, weight_paths, offsets, limits, stage=stage, throughput=throughput,
+        allow_recoupling=allow_recoupling, terminal_cohorts=terminal_cohorts, short_scope=short_scope,
+        recouple_cubic=recouple_cubic, projection=projection, uniform_channels=uniform_channels,
+        shared_limit=shared_limit, planes=planes, large_first=large_first,
+    )
+    (cg_meta, basis_paths, weight_paths, offsets, limits, root_factors, pairs, projection,
+     mixed_pair_windows, cohort_candidate) = topology
     full_support = all(width == channels for width in boundaries)
     if not (projection or short_scope or short_backward or recouple_cubic):
         return None
@@ -1698,342 +2084,40 @@ def make_segmented_source(preparation, *,
     balance_values = False
     output_spans = ()
     inline_projection = None
-    if window_plan is None:
-        if short_scope:
-
-            def plan_private_scope(capacity, channel_scopes=False, basis=None, pressure=None):
-                topology, support, weights = (cg_meta, limits, inline_projection) if basis is None else basis
-                for depth_first in (False, True):
-                    plan = make_plan(topology, basis_paths, offsets, support, capacity, single_scope=True,
-                                     depth_first=depth_first, output_scopes=output_scopes,
-                                     channel_scopes=channel_scopes)
-                    if plan is None:
-                        return None
-                    scopes = len(plan[0])
-                    if (not (output_scopes or partial_scopes) and scopes != 1) or (partial_scopes and scopes > 128):
-                        return None
-                    layout = {name: values for _, name, values in plan[3]}
-                    roots = layout["CG_ROOTS"]
-                    live_fields = planes
-                    for node_begin, node_end, root_begin, root_end in layout["CG_GROUPS"]:
-                        live = peak = 0
-                        nodes = layout["CG_NODES"][node_begin:node_end]
-                        for phase, node, _ in topological_lifetimes(nodes, {}):
-                            if phase == ENTER:
-                                live += node[3]
-                                peak = max(peak, live)
-                            elif phase == LEAVE:
-                                live -= node[3]
-                        active, mix_peak = private_weight_fields(roots[root_begin:root_end], weights)
-                        # All projected weights exist during the CG walk. Their source weights
-                        # can be released at the last combination, before CG temporaries exist.
-                        live_fields = max(live_fields, planes + max(peak + active, mix_peak))
-                    if live_fields * words_per_element <= 255:
-                        return plan, layout, live_fields
-                    if pressure is not None:
-                        pressure.append(live_fields)
-                return None
-
-            def compact_private_scope(scope, basis=None):
-                support = limits if basis is None else basis[1]
-                if partial_scopes and not output_scopes and len(set(support.values())) > 1:
-                    supported = plan_private_scope(short_scope, channel_scopes=True, basis=basis)
-                    if supported and compact_scope_tiles(supported[0][1], channel_tile, channel_tiles):
-                        def active_work(plan):
-                            return sum((work + planes) * ((width + channel_tile - 1) // channel_tile)
-                                       for work, width in zip(*plan[:2], strict=True))
-
-                        # Channel scopes repeat tile setup only on owners of useful work.
-                        if 5 * active_work(supported[0]) <= 4 * active_work(scope[0]):
-                            return supported, True
-                return scope, False
-
-            def active_owners(scope):
-                return sum((width + channel_tile - 1) // channel_tile for width in scope[0][1])
-
-            private = plan_private_scope(short_scope)
-            if private is None:
-                return None
-            finalized = None
-            if forward and partial_scopes:
-                candidates = private_basis_candidates(cg_meta, basis_paths, limits, offsets, root_factors, channel_tile)
-                for index, candidate in enumerate(candidates):
-                    if candidate is None:
-                        continue
-                    topology, support, factors, weights = candidate
-                    alternate = None
-                    capacities = (short_scope, 3 * short_scope // 4)
-                    if weights is not None:
-                        capacities = (short_scope, 7 * short_scope // 8, capacities[-1])
-                    sizes = iter(capacities)
-                    capacity = next(sizes)
-                    while capacity > 0:
-                        pressure = []
-                        alternate = plan_private_scope(
-                            capacity, basis=(topology, support, weights), pressure=pressure)
-                        if alternate is not None:
-                            break
-                        smaller = next(sizes, 0)
-                        if not smaller and weights is not None and pressure:
-                            # Scale the CG window to the space its measured live values can occupy.
-                            available = 255 // words_per_element - planes
-                            needed = min(pressure) - planes
-                            smaller = 8 * ((capacity * available // needed) // 8)
-                        capacity = smaller
-                    if alternate is not None:
-                        widths = tuple(stride for _, stride, _ in component_layout(meta, "input")) if index else ()
-                        setup = meta["input_dim"] + out_components + attributes
-                        old_work = private_scope_work(*private[:2], inline_projection, channel_tile, widths, channels, setup)
-                        new_work = private_scope_work(*alternate[:2], weights, channel_tile, widths, channels, setup)
-                        def resident(live):
-                            registers = meta.get("regs_per_multiprocessor", 64 * 1024)
-                            return max(1, registers // (32 * min(255, live * words_per_element)))
-                        improved = new_work < old_work
-                        if index and improved:
-                            improved = (new_work * resident(private[2]) < old_work * resident(alternate[2]) and
-                                        new_work * alternate[2] < old_work * private[2])
-                        if index and improved:
-                            prior_scope = compact_private_scope(private)
-                            trial_scope = compact_private_scope(alternate, (topology, support, weights))
-                            prior_plan, trial_plan = prior_scope[0], trial_scope[0]
-                            if prior_plan is not private:
-                                old_work = private_scope_work(*prior_plan[:2], inline_projection, channel_tile, widths, channels, setup)
-                            if trial_plan is not alternate:
-                                new_work = private_scope_work(*trial_plan[:2], weights, channel_tile, widths, channels, setup)
-                            improved = (new_work < old_work and active_owners(trial_plan) <= active_owners(prior_plan) and
-                                        new_work * resident(prior_plan[2]) < old_work * resident(trial_plan[2]) and
-                                        new_work * trial_plan[2] < old_work * prior_plan[2])
-                            finalized = trial_scope if improved else prior_scope
-                        if improved:
-                            private = alternate
-                            cg_meta, limits, root_factors, inline_projection = candidate
-            private, compacted = finalized if finalized is not None else compact_private_scope(private)
-            compact_tiles = compact_tiles or compacted
-            cg_plan, layout, live_fields = private
-            registers = meta.get("regs_per_multiprocessor", 64 * 1024)
-            processors = meta.get("multiprocessor_count", 1)
-            lane_budget = registers // (24 * 32 * words_per_element)
-            scope_budget = registers // (16 * 32 * words_per_element)
-            private_register_pressure = (
-                (compact_tiles or words_per_element > 1) and not balanced_scope and live_fields > scope_budget)
-            private_geometry = full_support and partial_scopes and warp_attributes and requested_threads > 64
-            if private_geometry and lane_budget < live_fields <= scope_budget:
-                # Lower repeated input traffic while preserving register residency.
-                capacity = 16 * ((scope_budget - planes) // 16)
-                wider = plan_private_scope(capacity) if capacity > short_scope else None
-                if wider is not None:
-                    wider_plan, _, wider_fields = wider
-                    wider_scopes = len(wider_plan[0])
-                    if (processors <= wider_scopes * channel_tiles and wider_scopes < len(cg_plan[0])
-                            and wider_fields <= scope_budget
-                            and 2 * requested_threads * wider_fields * words_per_element <= registers):
-                        cg_plan, layout, live_fields = wider
-            scopes = len(cg_plan[0])
-            roots = layout["CG_ROOTS"]
-            if output_scopes and not partial_scopes:
-                spans = []
-                for _, _, begin, end in layout["CG_GROUPS"]:
-                    outputs = {(root[3], root[3] + root[4]) for root in roots[begin:end]}
-                    if len(outputs) != 1:
-                        return None
-                    spans.append(outputs.pop())
-                if [i for begin, end in spans for i in range(begin, end)] != list(range(out_components)):
-                    return None
-                output_spans = tuple(spans)
-            long_register_scope = live_fields > lane_budget
-            # Use immediate lanes when the entire attribute row fits in four
-            # registers and the CG scope has work to overlap the extra loads.
-            attrs = meta["num_elements"]
-            if (not long_register_scope and 1 < attrs <= 16 // element_size
-                    and layout["CG_NODES"] and not (output_scopes or partial_scopes)):
-                register_attributes = attrs
-                balance_values = not full_support
-            if register_attributes and full_support:
-                # Limit the input values that overlap the weight-row temporaries.
-                feature_prefix = min(8, meta["input_dim"])
-                nodes = layout["CG_NODES"]
-                if all(lhs < 0 for _, lhs, _, _, _ in nodes):
-                    # A direct CG scope can reorder independent rows to shorten input live ranges.
-                    spare_registers = lane_budget - live_fields
-                    room_for_partials = spare_registers >= feature_prefix + 2 * attrs
-
-                    def locality(node):
-                        start, lhs, rhs, size, _ = node
-                        first, last = sorted((~lhs, rhs))
-                        locality = last if room_for_partials else last - first
-                        return (locality, first, last, -size, start)
-
-                    cg_plan = (*cg_plan[:3], tuple(
-                        (kind, name, sorted(values, key=locality) if name == "CG_NODES" else values)
-                        for kind, name, values in cg_plan[3]), cg_plan[4])
-                    row_offsets = layout["CG_ROWS"]
-                    # A scalar output has no independent row to overlap with its dot product.
-                    balance_values = room_for_partials and any(
-                        size == 1 and row_offsets[row + 1] - row_offsets[row] >= 10
-                        for _, _, _, size, row in nodes)
-            threads = min(64, requested_threads) if long_register_scope else requested_threads
-            # Amortize private dispatch when the independent scopes and registers can support wider CTAs.
-            if long_register_scope and private_geometry and scopes * channel_tiles >= processors:
-                threads = next((size for size in (requested_threads, requested_threads // 2)
-                                if size > threads and 2 * size * live_fields * words_per_element <= registers), threads)
-                wide_private = threads > 64
-                if wide_private and live_fields <= scope_budget and 1 < attrs <= 16 // element_size:
-                    complete_attributes = attrs
-        else:
-
-            support_budget = FIRST_REVERSE_SPLIT_WORK if stage == "backward" else 0
-            dependencies = None
-            if extend_second:
-                graph = cg_meta["cg_dag"]
-                roots = {root["selected_basis_id"]: root for root in graph["roots"]}
-                dependencies = window_dependencies(graph["nodes"], roots, pairs)
-                minimum_width = widest_window_path(graph["nodes"], *dependencies)
-
-            def plan_windows(capacity, root_capacity=64, scope_work_limit=support_budget):
-                layout = dict(pairs=pairs, depth_first=not second, root_capacity=root_capacity,
-                              pack_families=wide_projected_scope, scope_work_limit=scope_work_limit,
-                              support_tile=channel_tile if scope_work_limit else 1, dependencies=dependencies,
-                              weighted_support=forward)
-                plan = make_plan(cg_meta, basis_paths, offsets, limits, capacity,
-                                 terminal_affinity=terminal_affinity or mixed_pair_windows, **layout)
-                if mixed_pair_windows and plan and not sparse_channel_windows(
-                        *plan[:2], channel_tile, channel_tiles, refine=plan[4]):
-                    plan = make_plan(cg_meta, basis_paths, offsets, limits, capacity,
-                                     terminal_affinity=terminal_affinity, **layout)
-                return plan
-
-            jet_planes = {"forward": 1, "backward": 2, "double_backward": 4}[stage]
-            first_planes = first_reverse_fields(meta, pairs)
-            live_planes = planes
-            compact_first = stage == "backward" and not retain_features
-            if large_first or compact_first:
-                # Budget room for the wide attribute scan when the full
-                # workspace and an angular operand fit at the target residency.
-                widest = max(node["irrep_dim"] for node in cg_meta["cg_dag"]["nodes"] if node["kind"] == "input")
-                if large_first or not wide_reverse or (planes + jet_planes * widest) * 32 * element_size > shared_limit:
-                    live_planes = first_planes
-            register_windows = False
-            if stage == "backward" and projection and (recouple_cubic or wide_first):
-                graph = cg_meta["cg_dag"]
-                roots = {root["selected_basis_id"]: root for root in graph["roots"]}
-                dependencies = window_dependencies(graph["nodes"], roots, pairs)
-                widest = widest_window_path(graph["nodes"], *dependencies)
-                available = (shared_memory_budget(meta, 3) // (32 * element_size) - live_planes) // jet_planes
-                register_windows = widest > available
-                if register_windows:
-                    live_planes = first_planes
-            plans = []
-            sizes = ((requested_threads,) if throughput else (128, 64, 32)) if forward else (64, 32)
-            if wide_cta:
-                sizes = (32, 64, 128, 256)
-            elif (adaptive_second and not wide_second) or short_backward:
-                sizes = (128, 64, 32)
-            residency = (8, 6, 5, 4, 3, 2) if wide_second or register_windows else (8, 6, 5, 4, 3)
-            jet_words = jet_planes * (words_per_element if register_windows or extend_second else 1)
-            # A larger budget can produce a more expensive CG partition.
-            budgets = dict.fromkeys((resident, shared_memory_budget(meta, resident, opt_in=opt_in))
-                                    for opt_in in (False, True) for resident in residency)
-            for size in sizes:
-                for resident, budget in budgets:
-                    if adaptive_second or register_windows:
-                        # Budget persistent shared planes and register-resident CG jets separately.
-                        min_planes = live_planes - meta["input_dim"] if wide_second and pairs else live_planes
-                        shared_planes = min(live_planes, budget // (size * element_size))
-                        if shared_planes < min_planes:
-                            continue
-                        registers = meta.get("regs_per_multiprocessor", 64 * 1024) // (size * resident)
-                        register_budget = min(255, registers) - 40
-                        capacity = register_budget // jet_words
-                        if extend_second:
-                            # Reserve registers for inputs that cannot fit the shared tile at all.
-                            shared_capacity = shared_limit // (size * element_size)
-                            reload_words = max(0, live_planes - shared_capacity) * words_per_element
-                            budgeted = (register_budget - reload_words) // jet_words
-                            capacity = min(capacity, max(minimum_width, budgeted))
-                    else:
-                        capacity = (budget // (size * element_size) - live_planes) // jet_planes
-                    if capacity <= 0:
-                        continue
-                    register_limited = wide_first and register_windows and widest > capacity
-                    if register_limited:
-                        # Bound the nominal register excess by the space left in both launch modes.
-                        field_bytes = size * element_size
-                        dense_fields = budget // field_bytes - shared_planes
-                        value_fields = shared_memory_budget(meta, resident + 1) // field_bytes - shared_planes + attributes
-                        if (widest - capacity) * jet_planes > min(dense_fields, value_fields):
-                            continue
-                    plan = plan_windows(widest if register_limited else capacity)
-                    if plan is None:
-                        continue
-                    work, _, aux, _, _ = plan
-                    if not (adaptive_second or register_windows):
-                        shared_planes = live_planes + jet_planes * aux
-                    block_bytes = shared_planes * size * element_size + SHARED_RESERVE
-                    active_blocks = shared_per_sm // block_bytes
-                    if adaptive_second or register_windows:
-                        active_blocks = min(resident, active_blocks)
-                    active_warps = min(TARGET_WARPS, (size // 32) * active_blocks)
-                    # Fewer occupied warps can only pay if that tile avoids enough repeated CG work.
-                    uncached = 4 * (planes - shared_planes) if wide_second else 0
-                    score = (sum(work) + 16 * len(work) + uncached) / active_warps
-                    plans.append((score, size, capacity, plan, register_limited))
-            if plans:
-                _, threads, capacity, cg_plan, register_limited = min(plans, key=lambda proposal: proposal[0])
-                if not register_limited and (forward or pairs or (stage == "backward" and sum(cg_plan[0]) >= 150_000)):
-                    components = (4 if prefix_intervals or large_first else 2) * capacity
-                    if wide_projected_scope:
-                        # The forward transient prefixes occupy registers.
-                        registers = meta.get("regs_per_multiprocessor", 64 * 1024)
-                        register_components = min(255, registers // (16 * 32)) - 32
-                        components = max(components, register_components)
-                    wider = plan_windows(components, root_capacity=96 if prefix_intervals else 64)
-                    if forward or (wider is not None and (not pairs or sum(wider[0]) * 7 < sum(cg_plan[0]) * 6)):
-                        cg_plan = wider
-                    if stage == "backward" and pairs and components == 2 * capacity:
-                        window_work = sum(cg_plan[0])
-                        if window_work < FIRST_REVERSE_SPLIT_WORK:
-                            extended = plan_windows(4 * capacity)
-                            if extended is not None and sum(extended[0]) + TERMS_PER_SLICE <= window_work:
-                                cg_plan = extended
-                if (stage == "backward" and not register_limited and pairs and first_reverse_partitions(sum(cg_plan[0]))
-                        and len(set(limits.values())) > 1):
-                    # Compare support at the chosen live footprint and respect each TU's code budget.
-                    unit_budget = 3 * FIRST_REVERSE_UNIT_WORK
-                    aligned = plan_windows(cg_plan[2], scope_work_limit=FIRST_REVERSE_MAX_UNITS * unit_budget)
-                    if aligned is not None and aligned[4]:
-                        count = min(len(aligned[0]), first_reverse_partitions(sum(aligned[0])))
-                        if count:
-                            boundary = balanced_cuts(aligned[0], count)[-count - 1:]
-                            if (all(sum(aligned[0][a:b]) <= unit_budget for a, b in zip(boundary, boundary[1:]))
-                                    and channel_tile_work(*aligned[:2], channel_tile)
-                                    < channel_tile_work(*cg_plan[:2], channel_tile)):
-                                cg_plan = aligned
-            if packed_reverse:
-                cg_plan = make_plan(
-                    cg_meta, basis_paths, offsets, limits, 48, pairs=pairs,
-                    depth_first=False, fit_longest_path=True, terminal_affinity=True, pack_families=True,
-                )
-                threads = staged_threads
-        long_scope = False
-        if cg_plan is None and second and planes * 32 * element_size <= shared_limit:
-            threads = 32
-            capacity = max(1, (shared_limit // (threads * element_size) - planes) // jet_planes)
-            cg_plan = make_plan(cg_meta, basis_paths, offsets, limits, capacity, pairs=pairs,
-                               depth_first=False, fit_longest_path=True, support_tile=channel_tile)
-            long_scope = cg_plan is not None
-            if long_scope and pairs:
-                # Sequential branches can share a window without overlapping their live jets.
-                wider = make_plan(cg_meta, basis_paths, offsets, limits, 3 * cg_plan[2] // 2,
-                                  pairs=pairs, depth_first=False, fit_longest_path=True, support_tile=channel_tile)
-                if (wider is not None
-                        and 8 * channel_tile_work(*wider[:2], channel_tile)
-                        <= 7 * channel_tile_work(*cg_plan[:2], channel_tile)):
-                    before = reverse_window_pressure(cg_plan, pairs, channel_tile)
-                    after = reverse_window_pressure(wider, pairs, channel_tile)
-                    if all(new <= old for old, new in zip(before, after, strict=True)):
-                        cg_plan = wider
-    else:
+    if window_plan is not None:
         cg_plan, threads, long_scope = window_plan
+    elif short_scope:
+
+        from .forward import plan_private_value_windows
+
+        private = plan_private_value_windows(
+            cg_meta, basis_paths, offsets, limits, root_factors, short_scope=short_scope,
+            channel_tile=channel_tile, planes=planes, requested_threads=requested_threads, forward=forward,
+            full_support=full_support, warp_attributes=warp_attributes, compact_tiles=compact_tiles,
+            balanced_scope=balanced_scope, output_scopes=output_scopes, partial_scopes=partial_scopes,
+        )
+        if private is None:
+            return None
+        cg_meta, limits, root_factors, inline_projection = private.basis
+        cg_plan, threads, compact_tiles = private.windows, private.threads, private.compact_tiles
+        live_fields, lane_budget = private.live_fields, private.lane_budget
+        long_register_scope, wide_private = private.long_register_scope, private.wide_private
+        private_register_pressure = private.private_register_pressure
+        register_attributes, complete_attributes = private.register_attributes, private.complete_attributes
+        feature_prefix, balance_values, output_spans = (
+            private.feature_prefix, private.balance_values, private.output_spans,
+        )
+        long_scope = False
+    else:
+        budget = SegmentedWindowBudget(
+            channel_tile, planes, shared_limit, adaptive_second, extend_second, wide_second, wide_cta,
+            wide_first, wide_projected_scope, packed_reverse, staged_threads,
+        )
+        cg_plan, threads, long_scope, plan_windows = plan_segmented_windows(
+            meta, topology, budget, stage=stage, throughput=throughput, requested_threads=requested_threads,
+            retain_features=retain_features, prefix_intervals=prefix_intervals, recouple_cubic=recouple_cubic,
+            short_backward=short_backward, large_first=large_first, terminal_affinity=terminal_affinity,
+        )
     if cg_plan is None:
         if plan_only or forward or not pairs:
             return None
@@ -2054,14 +2138,14 @@ def make_segmented_source(preparation, *,
     if packed_reverse and partition is None and len(work) < 4:
         return None
     if plan_only:
-        return (cg_plan, threads, long_scope), topology_cache[topology_key]
+        return (cg_plan, threads, long_scope), topology
     if choose_cohorts and cohort_candidate and not packed_reverse:
         alternative = make_segmented_source(preparation, stage=stage, plan_only=True,
                                             terminal_cohorts=True, recouple_cubic=recouple_cubic)
         if alternative is not None:
             windows, topology = alternative
             if (channel_tile_work(*windows[0][:2], channel_tile) < channel_tile_work(work, group_limits, channel_tile)
-                    and (not topology[7] or len(topology[2]) * channels < 2**31)):
+                    and (not topology.projection or len(topology.weight_paths) * channels < 2**31)):
                 cg_plan, threads, long_scope = windows
                 (cg_meta, basis_paths, weight_paths, offsets, limits, root_factors, pairs, projection,
                  mixed_pair_windows, _) = topology
@@ -2093,41 +2177,15 @@ def make_segmented_source(preparation, *,
         factor_map = {offsets[basis]: value for basis, value in root_factors.items()}
         tables = (*tables, ("RootFactor", "CG_FACTORS", factor_map))
     if forward and throughput and partition is None and forward_source_limit:
-        total_work = sum(work)
-        # Bound each device translation unit once the emitted graph is large.
-        source_budget = 48 * TERMS_PER_SLICE
-        if total_work >= forward_source_limit * source_budget and len(work) >= 12:
-            from .forward import pack_for_windows, reuse_forward_families, split_forward
-
-            if not aligned_channels and len(set(limits.values())) > 1:
-                # Leave room at the compilation boundary for one indivisible window.
-                budget = ((total_work + source_budget - 1) // source_budget) * source_budget
-                aligned = plan_windows(aux_components, scope_work_limit=budget + max(work) + 1)
-                if (aligned is not None and aligned[4]
-                        and channel_tile_work(*aligned[:2], channel_tile)
-                        < channel_tile_work(work, group_limits, channel_tile)):
-                    work, group_limits, aux_components, tables, aligned_channels = aligned
-                    total_work = sum(work)
-            total_slices = (total_work + TERMS_PER_SLICE - 1) // TERMS_PER_SLICE
-            shared_cache = pack_for_windows(tables, pairs, total_slices, channels, channel_tile)
-            count = min(16, len(work), (total_work + source_budget - 1) // source_budget)
-            bounds = balanced_cuts(work, count)[-count - 1:]
-            cache_width = ((max(group_limits) + channel_tile - 1) // channel_tile) * channel_tile
-            cache_width = cache_width if 0 < cache_width < channels else 0
-            tables = reuse_forward_families(
-                tables, pairs, shared_cache, work, bounds, TERMS_PER_SLICE, balanced_cuts)
-            windows = (work, group_limits, aux_components, tables, aligned_channels), threads, long_scope
-            launch_geometry = [None] * count
-            sources = tuple(make_segmented_source(
-                preparation, stage=stage, partition=(i, count, lo, hi), allow_recoupling=allow_recoupling, throughput=throughput,
-                requested_threads=requested_threads, prefix_intervals=prefix_intervals,
-                window_plan=windows, forward_cache=shared_cache, cache_channels=cache_width,
-                grouped_geometry=grouped_geometry, terminal_cohorts=terminal_cohorts,
-                pipeline_weights=pipeline_weights, recouple_cubic=recouple_cubic,
-                partition_launches=launch_geometry)
-                for i, (lo, hi) in enumerate(zip(bounds, bounds[1:])))
-            return split_forward(sources, hot=any(shared_cache), geometry=launch_geometry,
-                                 element_type="double" if element_size == 8 else "float")
+        split = split_segmented_values(
+            preparation, plan_windows, cg_plan, threads, channel_tile=channel_tile, long_scope=long_scope,
+            source_limit=forward_source_limit, allow_recoupling=allow_recoupling, throughput=throughput,
+            requested_threads=requested_threads, prefix_intervals=prefix_intervals, grouped_geometry=grouped_geometry,
+            terminal_cohorts=terminal_cohorts, pipeline_weights=pipeline_weights, recouple_cubic=recouple_cubic,
+            stage=stage, pairs=pairs, limits=limits,
+        )
+        if split is not None:
+            return split
     staged_reverse = False
     if packed_reverse:
         other_planes = 2 * out_components + attributes
@@ -2157,49 +2215,14 @@ def make_segmented_source(preparation, *,
                 # Bound the compiled derivative scope while preserving independent windows.
                 pieces = min(12, max(4, (code_work + 65535) // 65536))
         if pieces:
-            if large_first:
-                pieces = min(pieces, len(work))
-            bounds = balanced_cuts(work, pieces)[-pieces - 1:]
-            if large_first and any(sum(work[a:b]) > unit_work_limit for a, b in zip(bounds, bounds[1:])):
-                return None
-
-            windows = cg_plan, threads, long_scope
-            first_launches = [None] * pieces if stage == "backward" else None
-            sources = tuple(make_segmented_source(
-                preparation, stage=stage, partition=(i, pieces, lo, hi), allow_recoupling=allow_recoupling, throughput=throughput,
-                requested_threads=requested_threads, window_plan=windows,
-                terminal_cohorts=terminal_cohorts,
-                recouple_cubic=recouple_cubic, staged_geometry=staged_geometry, partition_launches=first_launches)
-                for i, (lo, hi) in enumerate(zip(bounds, bounds[1:])))
-            if any(source is None for source in sources):
-                return None
-            costs = max_rows = None
-            window_floors = None
-            if packed_reverse:
-                costs = tuple(sum(work[a:b]) for a, b in zip(bounds, bounds[1:]))
-                largest_row = max(meta["input_size"], meta["output_dim"], attributes, basis_width)
-                memory_budget = max(128 * 1024 * 1024, 4 * meta.get("l2_cache_bytes", 0))
-                max_rows = INDEX_HEADROOM // largest_row
-                if staged_reverse:
-                    max_rows = min(max_rows, 65535 * (threads // channel_tile))
-                else:
-                    max_rows = min(max_rows, max(1, memory_budget // (2 * element_size * basis_width)))
-            elif second and not long_scope:
-                # A partition's global channel tiles can leave many narrow groups idle.
-                window_floors = []
-                for first, last in zip(bounds, bounds[1:]):
-                    sizes = work[first:last]
-                    active = channel_tile_work(sizes, group_limits[first:last], channel_tile)
-                    dense = max(1, sum(sizes) * channel_tiles)
-                    floor = max(4, (16 * active + dense - 1) // dense)
-                    tiles = (max(group_limits[first:last]) + channel_tile - 1) // channel_tile
-                    window_floors.append((floor, tiles if tiles < channel_tiles else None))
-            return split_cg(sources, projection=projection, stage=stage,
-                            attribute_variants=not packed_reverse and stage != "backward",
-                            min_grid_waves=(32 + pieces - 1) // pieces if long_scope else 0,
-                            register_costs=costs, max_rows=max_rows, staged_weights=staged_reverse,
-                            default_shared=default_shared, window_floors=window_floors,
-                            first_launches=first_launches, element_type="double" if element_size == 8 else "float")
+            return split_segmented_derivatives(
+                preparation, cg_plan, threads, pieces, channel_tile=channel_tile, channel_tiles=channel_tiles,
+                long_scope=long_scope, stage=stage, allow_recoupling=allow_recoupling, throughput=throughput,
+                requested_threads=requested_threads, terminal_cohorts=terminal_cohorts, recouple_cubic=recouple_cubic,
+                staged_geometry=staged_geometry, large_first=large_first,
+                unit_work_limit=unit_work_limit if large_first else None, packed_reverse=packed_reverse,
+                staged_reverse=staged_reverse, projection=projection, basis_width=basis_width,
+            )
     # More atom rows per CTA amortize shared input setup for narrow channel tiles.
     if value_projection and (planes + prefix_slots) * 128 * element_size <= shared_limit:
         threads = max(128, threads)
@@ -2494,7 +2517,7 @@ def make_segmented_source(preparation, *,
         )
 
     if short_scope:
-        from .forward import inline_value_scope, render_compact_tiles
+        from .forward import inline_value_scope, private_weight_fields, render_compact_tiles
 
         full_support = all(width == channels for width in (*meta["input_channels"], *meta["output_channels"]))
         weight_peaks = ()
@@ -2613,74 +2636,12 @@ def make_segmented_source(preparation, *,
             source = launch_short_backward(text, calls, direct_windows)
         else:
             source = text
-    projection_source = prepare = finalize = ""
-    if projection:
-        if wide_second and partition is None and not packed_reverse:
-            # Unprojection writes every compact original weight slot.
-            source = (source.replace(
-                "if (need_weights) sw = at::zeros_like(weights);",
-                "if (need_weights) sw = at::empty_like(weights);", 1,
-            ).replace(
-                "    } else {\n        if (sx.defined()) sx.zero_();",
-                "    } else {\n        if (sw.defined()) sw.zero_();\n        if (sx.defined()) sx.zero_();", 1,
-            ))
-        if forward and (throughput or value_projection):
-            initialize_output = bool(attribute_tile or value_projection)
-            projection_source = value_projection_kernel(meta, weight_paths, limits, initialize_output=initialize_output)
-            prepare = PREPARE_VALUES
-            if initialize_output:
-                prepare = prepare.replace(
-                    "weights.data_ptr<Element>(), destination);",
-                    "weights.data_ptr<Element>(), destination,\n"
-                    "            sg.data_ptr<Element>(), slices > 1 ? nodes * OUTPUT_SIZE : 0);", 1)
-        else:
-            projection_source = weight_projection_kernel(
-                meta, weight_paths, limits, initialize_input=projected_first, compact=register_second)
-            prepare, finalize = PROJECTION_PREPARE, PROJECTION_FINALIZE
-            if projected_first:
-                prepare = prepare.replace(
-                    "contraction_sw, nullptr, 1);",
-                    "contraction_sw, nullptr, 1,\n"
-                    "            need_x ? sx.data_ptr<Element>() : nullptr, need_x && slices > 1 ? nodes * Index(INPUT_SIZE) : 0);",
-                    1,
-                )
-                source = (source.replace(
-                    "        if (slices > 1) {\n"
-                    "            if (sx.defined()) sx.zero_();\n"
-                    "            if (sg.defined()) sg.zero_();\n"
-                    "        }\n",
-                    "        if (slices > 1 && sg.defined()) sg.zero_();\n", 1,
-                ))
-                contiguous = (all(width == channels for width in meta["path_channels"])
-                              and all(offset == i * channels for i, offset in enumerate(meta["path_offsets"]))
-                              and all(limits[basis] == channels for basis in range(len(weight_paths))))
-                # Leave room in constant memory for other lookup tables.
-                if contiguous and projection_constant_bytes(meta, weight_paths) <= 48 * 1024:
-                    projection_source = use_contiguous_weight_rows(projection_source)
-                    source = (source.replace(
-                        "if (need_weights) sw = at::zeros_like(weights);",
-                        "if (need_weights) sw = nodes ? at::empty_like(weights) : at::zeros_like(weights);", 1,
-                    ))
-            if staged_reverse:
-                # Retain the ordinary projection planes for attribute gradients.
-                projection_source = projection_source.replace(
-                    "if (bw) projected[2 * BASIS_WEIGHT_SIZE + index] = second;",
-                    "reinterpret_cast<float2*>(projected + 2 * BASIS_WEIGHT_SIZE)[index] = {value, direction};",
-                    1,
-                )
-                prepare = prepare.replace("at::empty({2, BASIS_WEIGHT_SIZE}", "at::empty({4, BASIS_WEIGHT_SIZE}", 1)
-            elif packed_reverse:
-                from .double_backward import PACK_WEIGHT_JETS
-
-                projection_source += PACK_WEIGHT_JETS
-                prepare = prepare.replace(
-                    "        auto projected = at::empty({2, BASIS_WEIGHT_SIZE}, weights.options());",
-                    """        const Index mixed_count = nodes * (BASIS_WEIGHT_SIZE / NUM_ELEMENTS);
-        auto projected = at::empty({2 * (BASIS_WEIGHT_SIZE + mixed_count)}, weights.options());"""
-                ) + """        auto* mixed = reinterpret_cast<float2*>(projected_ptr + 2 * BASIS_WEIGHT_SIZE);
-        pack_weight_jets<<<std::min<Index>((mixed_count + 255) / 256, 65535), 256, 0, stream>>>(
-            attrs.data_ptr<Element>(), ra_ptr, projected_ptr, contraction_rw, mixed, mixed_count);
-"""
+    source, projection_source, prepare, finalize = render_weight_projection(
+        source, meta, weight_paths, limits, projection=projection, forward=forward, throughput=throughput,
+        value_projection=value_projection, attribute_tile=attribute_tile, host_binding=partition is None,
+        wide_second=wide_second, projected_first=projected_first, register_second=register_second,
+        staged_reverse=staged_reverse, packed_reverse=packed_reverse,
+    )
     max_rows = short_rows
     if forward and not short_scope and (work_slices >= 16 or hot or prefixes or attribute_tile):
         # A grid-stride loop may advance one capped 256-thread grid past its last item.
@@ -2793,42 +2754,14 @@ def make_segmented_source(preparation, *,
     pair_planes = FIRST_PAIR_ADJOINT_SLOTS if compact_first_attributes and "pair_workspace" in definitions else 0
     if ((compact_first_attributes or second) and not (packed_reverse or register_second)
             and (register_first_adjoint or not projected_shards)):
-        full_bytes = constants["SHARED_BYTES"]
-        value_bytes = full_bytes - attributes * threads * element_size
-        value_storage = str(value_bytes)
-        if register_first_adjoint:
-            value_bytes = (2 * input_dim - adjoint_registers + out_components + pair_planes) * plane_bytes
-            tail = f" + {pair_planes}" if pair_planes else ""
-            value_storage = (f"(2 * INPUT_COMPONENTS - {adjoint_registers} "
-                             f"+ OUTPUT_COMPONENTS{tail}) * THREADS * sizeof(Element)")
-        if 0 < value_bytes and shared_per_sm // (value_bytes + SHARED_RESERVE) > shared_per_sm // (full_bytes + SHARED_RESERVE):
-            if pair_planes:
-                # Pair adjoints are live even when the attribute gradient is absent.
-                pair_anchor = r"(volatile Element\* pair_workspace = [^\n]+) \+ NUM_ELEMENTS(\) \* THREADS;)"
-                attribute_anchor = r"(const Plane attr_sum\{[^\n]+)(\) \* THREADS\};)"
-                rendered, moved = re.subn(pair_anchor, r"\1\2", rendered)
-                assert moved == definitions.count("volatile Element* pair_workspace = ")
-                rendered, moved = re.subn(attribute_anchor, rf"\g<1> + {pair_planes}\2", rendered)
-                assert moved > 0
-            rendered = rendered.replace(
-                f"constexpr int SHARED_BYTES = {full_bytes};",
-                f"constexpr int SHARED_BYTES = {full_bytes};\n"
-                f"constexpr int VALUE_SHARED_BYTES = {value_storage};", 1)
-            if partition is None:
-                rendered = rendered.replace(
-                    "Element* sa, Element* sg, Index nodes\n) {",
-                    "Element* sa_arg, Element* sg, Index nodes\n) {\n"
-                    "    auto* sa = WithAttributes ? sa_arg : nullptr;", 1)
-                rendered = compact_attribute_launch(rendered)
-                # Keep room for L1 when the value tile can meet its launch bound
-                # with half the shared capacity. The dense entry keeps its budget.
-                if (adaptive_second and launch_bounds
-                        and 2 * target_blocks * (value_bytes + SHARED_RESERVE) <= shared_per_sm):
-                    rendered = rendered.replace(
-                        "contract<false>, cudaFuncAttributePreferredSharedMemoryCarveout,\n"
-                        "                                       cudaSharedmemCarveoutMaxShared",
-                        "contract<false>, cudaFuncAttributePreferredSharedMemoryCarveout,\n"
-                        "                                       50", 1)
+        rendered = trim_attribute_workspace(
+            rendered, definitions, constants["SHARED_BYTES"],
+            input_dim=input_dim if register_first_adjoint else None, output_dim=out_components,
+            attrs_bytes=attributes * threads * element_size, plane_bytes=plane_bytes if register_first_adjoint else None,
+            register_first_adjoint=register_first_adjoint, adjoint_registers=adjoint_registers,
+            pair_planes=pair_planes, host_binding=partition is None, shared_per_sm=shared_per_sm,
+            l1_blocks=target_blocks if adaptive_second and launch_bounds else None,
+        )
     if bounded_pair_windows:
         from .backward import schedule_resident_windows
 
