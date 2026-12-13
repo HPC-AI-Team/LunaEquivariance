@@ -5,6 +5,7 @@ from textwrap import dedent, indent
 import torch
 
 from ....utils.cg import emit_cg_source
+from ....utils.runtime import registers_per_thread
 from .....utils.precision import cuda_source_for_dtype, float_literal, get_fp64_mma
 from .....utils.extension import (
     get_cuda_arch,
@@ -13,15 +14,18 @@ from .....utils.extension import (
 )
 from .utils import (
     SCALAR_WEIGHT_LOADER,
-    UVW_FWD_ACCUMULATOR_LIMIT,
-    UVW_FWD_LARGE_BATCH_THRESHOLD,
     UVW_FWD_MAX_SPLITS,
     UVW_GEMM_TARGET_BLOCKS_PER_SM,
     UVW_GEMM_THREADS,
     UVW_GEMM_TILE_ELEMENTS,
-    UVW_SCALAR_TARGET_BLOCKS,
-    UVW_TARGET_BLOCKS,
+    UVW_SCALAR_BLOCKS_PER_SM,
+    UVW_OUTPUT_BLOCKS_PER_SM,
+    UVW_THREADS,
+    gemm_channel_tile,
 )
+
+
+FP64_TILE_ROWS = 32
 
 
 def make_uvw_forward_external_kernel(
@@ -56,7 +60,7 @@ def make_uvw_forward_external_kernel(
                 meta, kernel_name, tile_channels, arch=arch
             )
         # Cheap CG rows benefit from a smaller double accumulator fragment.
-        if aligned_tiles and components * 2 <= UVW_FWD_ACCUMULATOR_LIMIT:
+        if aligned_tiles and components * 2 <= meta["accumulator_limit"]:
             tile_channels = min(tile_channels, 32)
     groups = {}
     for spec in meta["generated_specs"]:
@@ -66,6 +70,11 @@ def make_uvw_forward_external_kernel(
     max_tiles = max(
         (channels + tile_channels - 1) // tile_channels for _, channels, _ in groups
     )
+    widest_output = max(channels for _, channels, _ in groups)
+    lanes = min(32, max(8, 1 << (widest_output - 1).bit_length()))
+    threads = 128
+    items_per_block = threads // lanes
+    lane_mask = "0xffffffffu" if lanes == 32 else f"{(1 << lanes) - 1}u << (threadIdx.x & {32 - lanes})"
     zero_output = sum(c * d for _, c, d in groups) != meta["out_dim"]
     used = {name for pairs, weight in products for pair in pairs for name in pair}
     used.update(weight for _, weight in products)
@@ -78,27 +87,26 @@ def make_uvw_forward_external_kernel(
     # Groups share one CUDA register allocation, so size the ring for the
     # largest per-lane accumulator fragment in this kernel.
     accumulator_values = max(
-        d3 * min(tile_channels // 32, (channels + 31) // 32)
+        d3 * min(tile_channels // lanes, (channels + lanes - 1) // lanes)
         for _, channels, d3 in groups
     )
-    rows = (
-        2 if pipeline_weights and accumulator_values <= UVW_FWD_ACCUMULATOR_LIMIT else 1
-    )
+    weight_stages = 1
+    if pipeline_weights and accumulator_values <= meta["accumulator_limit"]:
+        weight_stages = 4 if accumulator_values <= meta["accumulator_limit"] // 2 else 2
     cases = []
     for group, ((offset, channels, d3), specs) in enumerate(groups.items()):
-        columns = min(tile_channels // 32, (channels + 31) // 32)
+        columns = min(tile_channels // lanes, (channels + lanes - 1) // lanes)
         vector = (
             pipeline_weights
-            and rows == 1
             and columns in (2, 4)
             and channels % columns == 0
             and meta["weight_numel"] % columns == 0
             and all(spec["weight_offset"] % columns == 0 for spec in specs)
         )
-        width = columns * 32
+        width = columns * lanes
         lines = [
             rf"""if (group == {group}) {{
-    Index item=(task/{max_tiles})*4+(threadIdx.x>>5);
+    Index item=(task/{max_tiles})*{items_per_block}+(threadIdx.x/{lanes});
     int tile_column=(task%{max_tiles})*{width};
     if (item>=items || tile_column>={channels}) return;
     {f'int column=tile_column+lane*{columns};' if vector else 'int column=tile_column+lane;'}
@@ -162,20 +170,24 @@ def make_uvw_forward_external_kernel(
                 lines.append(path_padding + "    }")
             else:
                 for n in range(columns):
-                    lines.append(indent(rf"""if(column+{n * 32}<{weight_channels}) {{
-    const float* src={weight}+int64_t(item)*{meta['weight_numel']}+{weight_offset}+int64_t(row)*{weight_channels}+column+{n * 32};
+                    lines.append(indent(rf"""if(column+{n * lanes}<{weight_channels}) {{
+    const float* src={weight}+int64_t(item)*{meta['weight_numel']}+{weight_offset}+int64_t(row)*{weight_channels}+column+{n * lanes};
     asm volatile("ld.global.L1::no_allocate.f32 %0,[%1];":"=f"(fragment[{n}]):"l"(src));
 }}""", path_padding + "    "))
-            lines += [path_padding + "};", path_padding + "#pragma unroll 1", path_padding + "for (int base=begin;base<end;base+=32) {"]
-            buffers = ("next",) if rows == 1 else ("next0", "next1")
-            for slot, buffer in enumerate(buffers):
-                lines.append(f"{path_padding}    Mma::FragmentB {buffer};\n{path_padding}    {buffer}.clear();")
-                guard = f"if(base+{slot}<end) " if rows > 1 else ""
-                lines.append(f"{path_padding}    {guard}load_weight({buffer},base+{slot});")
+            lines += [path_padding + "};", path_padding + "#pragma unroll 1",
+                      path_padding + f"for (int base=begin;base<end;base+={lanes}) {{"]
+            lines.append(indent(f"""Mma::FragmentB next[{weight_stages}];
+#pragma unroll
+for (int slot=0;slot<{weight_stages};++slot) {{
+    next[slot].clear();
+    if (base+slot<end)
+        load_weight(next[slot],base+slot);
+}}""", path_padding + "    "))
             lines += [f"{path_padding}    float z{k}=0.f;" for k in range(d3)]
-            lines += [f"{path_padding}    int p=base+lane;", f"{path_padding}    if(p<end) {{\n{path_padding}        int u=p/{edges},v=p%{edges};"]
+            lines += [f"{path_padding}    int p=base+lane;",
+                      f"{path_padding}    if(p<end) {{\n{path_padding}        int u=p/{edges},v=p%{edges};"]
             if multiple:
-                lines += [indent(emit_cg_source(meta, spec, pairs=(("a", "b"),)), path_padding + "        ")]
+                lines.append(indent(emit_cg_source(meta, spec, pairs=(("a", "b"),)), path_padding + "        "))
                 has_optional_pair = any(len(pairs) == 1 for pairs, _ in products)
                 lines += [
                     path_padding + ("        if(a1!=nullptr) {" if has_optional_pair else "        {"),
@@ -183,35 +195,25 @@ def make_uvw_forward_external_kernel(
                     path_padding + "        }",
                 ]
             else:
-                lines += [indent(emit_cg_source(meta, spec, pairs=products[0][0]), path_padding + "        ")]
-            lines += [
-                path_padding + "    }",
-                path_padding + "    #pragma unroll 4",
-                (
-                    path_padding + "    for(int k=0;k<32 && base+k<end;++k) {"
-                    if rows == 1
-                    else f"{path_padding}    for(int k=0;k<32 && base+k<end;k+={rows}) {{"
-                ),
-            ]
-            mma_padding = path_padding + ("            " if rows > 1 else "        ")
-            for slot, buffer in enumerate(buffers):
-                if rows > 1:
-                    lines.append(f"{path_padding}        if(k+{slot}<32 && base+k+{slot}<end) {{")
-                lines += [f"{mma_padding}Mma::FragmentA a;\n{mma_padding}Mma::FragmentB b;", f"{mma_padding}b={buffer};"]
-                lines.append(f"{mma_padding}if(k+{slot + rows}<32 && base+k+{slot + rows}<end) {{")
-                lines.append(f"{mma_padding}    load_weight({buffer},base+k+{slot + rows});")
-                shuffle = "k" if rows == 1 else f"k+{slot}"
-                lines += [
-                    mma_padding + "}",
-                    *[
-                        f"{mma_padding}a[{r}]=__shfl_sync(0xffffffff,z{r},{shuffle});"
-                        for r in range(d3)
-                    ],
-                    mma_padding + "Mma()(accum,a,b,accum);",
-                ]
-                if rows > 1:
-                    lines.append(path_padding + "        }")
-            lines += [path_padding + "    }", path_padding + "}"]
+                lines.append(indent(emit_cg_source(meta, spec, pairs=products[0][0]), path_padding + "        "))
+            lines.append(path_padding + "    }")
+            shuffles = "\n".join(f"a[{r}]=__shfl_sync(mask,z{r},k+slot,{lanes});" for r in range(d3))
+            lines.append(indent(f"""#pragma unroll 4
+for (int k=0;k<{lanes} && base+k<end;k+={weight_stages}) {{
+    #pragma unroll
+    for (int slot=0;slot<{weight_stages};++slot) {{
+        if (base+k+slot>=end)
+            continue;
+        Mma::FragmentA a;
+        Mma::FragmentB b=next[slot];
+        const int offset=k+slot+{weight_stages};
+        if (offset<{lanes} && base+offset<end)
+            load_weight(next[slot],base+offset);
+{indent(shuffles, "        ")}
+        Mma()(accum,a,b,accum);
+    }}
+}}
+}}""", path_padding + "    "))
             if multiple:
                 lines.append("        }")
             lines.append("    }")
@@ -221,7 +223,7 @@ def make_uvw_forward_external_kernel(
         int component=r;
 #pragma unroll
         for(int n=0;n<{columns};++n) {{
-            {'int c=column+n;' if vector else 'int c=column+n*32;'}
+            {'int c=column+n;' if vector else f'int c=column+n*{lanes};'}
             if(item<items && c<{channels}) {{
                 float* dst=out+int64_t(item)*{meta['out_dim']}+{offset}+c*{d3}+component;
                 *dst=accum[r*{columns}+n];
@@ -241,13 +243,14 @@ def make_uvw_forward_external_kernel(
 #include <c10/cuda/CUDAException.h>
 #include <cutlass/gemm/thread/mma.h>
 __global__ __launch_bounds__(128, 4) void {kernel_name}({pointers}, float *__restrict__ out, int64_t items) {{
-    int lane = threadIdx.x & 31;
+    const int lane = threadIdx.x & {lanes - 1};
+    const unsigned mask = {lane_mask};
     int group = blockIdx.x % {len(groups)};
     Index task = blockIdx.x / {len(groups)};
 {indent(chr(10).join(cases), "    ")}
 }}
 """
-    grid = f"{len(groups) * max_tiles}*((items+3)/4)"
+    grid = f"{len(groups) * max_tiles}*((items+{items_per_block - 1})/{items_per_block})"
     return kernel, grid, zero_output, inputs
 
 
@@ -419,7 +422,8 @@ def make_uvw_forward_scalar_fused_kernel(meta, kernel_name, products):
             for s in meta["generated_specs"]
         ),
     )
-    splits = f"min(int64_t({max_splits}),max(int64_t(1),(int64_t({UVW_SCALAR_TARGET_BLOCKS})+({output_tiles})-1)/({output_tiles})))"
+    target_blocks = meta["multiprocessors"] * UVW_SCALAR_BLOCKS_PER_SM
+    splits = f"min(int64_t({max_splits}),max(int64_t(1),(int64_t({target_blocks})+({output_tiles})-1)/({output_tiles})))"
     dispatch = []
     totals = []
     for (offset, channels, d), specs in groups.items():
@@ -648,17 +652,27 @@ def make_uvw_forward_cutlass_kernel(meta, kernel_name, products, *, accumulate=F
     pointers=tuple(r for r in ('x','y','w','rx','ry','rw','bx','by','bw') if r in used)
     scalar = all(s["d2"] == 1 and s["d1"] == s["d3"] for s in meta["generated_specs"])
     channel_alignment = min(s["out_channels"] & -s["out_channels"] for s in meta["generated_specs"])
-    tile_columns = min(256, max(64, channel_alignment)) if scalar else 64
-    tile_rows = min(128, UVW_GEMM_TILE_ELEMENTS // tile_columns) if scalar else 64
+    widest_output = max(channels for _, channels, _ in groups)
+    # The CUTLASS SIMT output iterator needs at least 32 columns.
+    tile_columns = max(32, gemm_channel_tile(widest_output))
+    if scalar:
+        tile_columns = min(256, max(64, channel_alignment))
     threads = UVW_GEMM_THREADS if scalar else 128
-    warp_columns = min(64, tile_columns // 2) if scalar else 32
-    alignment_b = min(4, tile_columns * 8 // threads) if scalar else 1
+    tile_elements = UVW_GEMM_TILE_ELEMENTS if scalar else threads * 32
+    tile_rows = min(128 if scalar else 64, tile_elements // tile_columns)
+    warp_rows = 32 if scalar else tile_rows // 2
+    warp_columns = min(64, tile_columns // 2)
+    alignment_b = min(4, tile_columns * 8 // threads)
     if any(s["out_channels"] % alignment_b or s["weight_offset"] % alignment_b for s in meta["generated_specs"]):
         alignment_b = 1
+    reuse_scratch = scalar or accumulate or tile_rows * tile_columns <= 2048
+    mma_storage = "storage.multiply.iterators" if reuse_scratch else "storage.main_loop"
+    weight_iterator = f"{kernel_name}_WeightIterator" if reuse_scratch else "BaseMma::IteratorB"
     output_tiles = '+'.join(f'(((num_items*int64_t({d3})+{tile_rows-1})/{tile_rows})*{(channels+tile_columns-1)//tile_columns})' for _,channels,d3 in groups)
+    multiprocessors = meta["multiprocessors"]
+    output_blocks = multiprocessors * UVW_OUTPUT_BLOCKS_PER_SM
     split_source = ""
     if scalar:
-        multiprocessors = meta["multiprocessors"]
         target_blocks = multiprocessors * UVW_GEMM_TARGET_BLOCKS_PER_SM
         reduction_tiles = max((spec["path_channels"] + 7) // 8 for spec in meta["generated_specs"])
         split_source = f"""
@@ -687,7 +701,7 @@ CUTLASS_HOST_DEVICE int64_t {kernel_name}_split_k(int64_t tiles) {{
         ntiles=(channels+tile_columns-1)//tile_columns
         tasks=f'((num_items*int64_t({d3})+{tile_rows-1})/{tile_rows})*{ntiles}'
         contributions=len(specs)*len(products)
-        requested=f'(1+{UVW_TARGET_BLOCKS-1}/({output_tiles}))'
+        requested=f'(1+{output_blocks-1}/({output_tiles}))'
         splits=f'({requested}<{contributions}?{requested}:{contributions})' if accumulate else '1'
         if accumulate:
             tasks=f'({tasks})*({splits})'
@@ -778,7 +792,7 @@ struct {kernel_name}_CG{index} {{
             typename {kernel_name}_WeightIterator::Params bparams(cutlass::layout::RowMajor({channels}));
             {kernel_name}_WeightIterator b(bparams,const_cast<float*>({weight}+{spec['weight_offset']}),
             {{end_k,{channels}}},threadIdx.x,{{begin_k,tile_column}});
-            Mma mma(storage.main_loop,threadIdx.x,threadIdx.x/32,threadIdx.x%32);
+            Mma mma({mma_storage},threadIdx.x,threadIdx.x/32,threadIdx.x%32);
             mma((end_k-begin_k+7)/8,accum,a,b,accum);
             __syncthreads();
         }}
@@ -808,10 +822,10 @@ struct {kernel_name}_CG{index} {{
         using A={kernel_name}_Iterator<{kernel_name}_CG{index}>;
         using Mma={kernel_name}_Mma<A>;
         A a({{input_x,input_y,other_x,other_y}},num_items*int64_t({d3}),end_k,tile_row,threadIdx.x,scratch,begin_k);
-        typename BaseMma::IteratorB::Params bparams(cutlass::layout::RowMajor({channels}));
-        typename BaseMma::IteratorB b(bparams,const_cast<float*>(weight+{spec['weight_offset']}),
+        typename {weight_iterator}::Params bparams(cutlass::layout::RowMajor({channels}));
+        {weight_iterator} b(bparams,const_cast<float*>(weight+{spec['weight_offset']}),
         {{end_k,{channels}}},threadIdx.x,{{begin_k,tile_column}});
-        Mma mma(storage.main_loop,threadIdx.x,threadIdx.x/32,threadIdx.x%32);
+        Mma mma({mma_storage},threadIdx.x,threadIdx.x/32,threadIdx.x%32);
         mma((end_k-begin_k+7)/8,accum,a,b,accum);
         __syncthreads();
     }}
@@ -870,7 +884,7 @@ using {kernel_name}_WeightIterator=cutlass::transform::threadblock::PredicatedTi
     cutlass::MatrixShape<8,{tile_columns}>,float,cutlass::layout::RowMajor,0,{kernel_name}_WeightMap,{alignment_b}>;
 using {kernel_name}_WeightSmemIterator=cutlass::transform::threadblock::RegularTileIterator<
     cutlass::MatrixShape<8,{tile_columns}>,float,cutlass::layout::RowMajor,0,{kernel_name}_WeightMap>;
-''' if scalar else f'''
+''' if reuse_scratch else f'''
 using {kernel_name}_WeightIterator=typename {kernel_name}_Default::Mma::IteratorB;
 using {kernel_name}_WeightSmemIterator=typename {kernel_name}_Default::Mma::SmemIteratorB;
 '''
@@ -964,6 +978,15 @@ struct {kernel_name}_Mma : cutlass::gemm::threadblock::MmaPipelined<
     }}
 }};
 '''
+    if reuse_scratch:
+        multiply_storage = f"""struct {{
+            typename BaseMma::SharedStorage iterators;
+            float scratch[{tile_rows} * 8];
+        }} multiply;"""
+        scratch_storage = "float* scratch = storage.multiply.scratch;"
+    else:
+        multiply_storage = "typename BaseMma::SharedStorage main_loop;"
+        scratch_storage = f"__shared__ float scratch[{tile_rows} * 8];"
     code=f'''
 #include <algorithm>
 #include <ATen/ATen.h>
@@ -979,7 +1002,7 @@ namespace {{
 using {kernel_name}_Default = typename cutlass::gemm::device::Gemm<
     float, cutlass::layout::RowMajor, float, cutlass::layout::RowMajor, float, cutlass::layout::RowMajor,
     float, cutlass::arch::OpClassSimt, cutlass::arch::Sm80,
-    cutlass::gemm::GemmShape<{tile_rows}, {tile_columns}, 8>, cutlass::gemm::GemmShape<32, {warp_columns}, 8>, cutlass::gemm::GemmShape<1, 1, 1>,
+    cutlass::gemm::GemmShape<{tile_rows}, {tile_columns}, 8>, cutlass::gemm::GemmShape<{warp_rows}, {warp_columns}, 8>, cutlass::gemm::GemmShape<1, 1, 1>,
     cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2, 1, 1>::GemmKernel;
 {weight_iterators}
@@ -1064,11 +1087,11 @@ template <bool Accumulate>
 __global__ {f"__launch_bounds__({threads},2)" if scalar else ""} void {kernel_name}({','.join('const float* __restrict__ '+r for r in pointers)}, float *__restrict__ out, int64_t num_items, int out_stride, Index total_tasks) {{
     using BaseMma = typename {kernel_name}_Default::Mma;
     union Storage {{
-        typename BaseMma::SharedStorage main_loop;
+        {multiply_storage}
         typename {kernel_name}_Default::Epilogue::SharedStorage epilogue;
     }};
     __shared__ Storage storage;
-    __shared__ float scratch[{tile_rows} * 8];
+    {scratch_storage}
     const int64_t task = blockIdx.x;
     int64_t cursor = 0;
 {indent(chr(10).join(dispatch), "    ")}
@@ -1147,7 +1170,9 @@ def make_uvw_forward_shared_kernel(
         spec["out_channels"] >= 128 for spec in specs
     )
     threads = 128
-    tile_columns, tile_rows = 64, 32
+    widest_output = max(spec["out_channels"] for spec in specs)
+    tile_columns = gemm_channel_tile(widest_output)
+    tile_rows = FP64_TILE_ROWS
     a_store = "index ^ (((index / TileK) & 3) << 2)"
     tile_reduction = 16 if len(products) > 1 else 32
     groups: dict[tuple[int, int, int], list[dict[str, object]]] = {}
@@ -1171,9 +1196,22 @@ def make_uvw_forward_shared_kernel(
             item[0][0],
         ),
     )
+    def output_tiles(items):
+        return " + ".join(
+            f"(({items}*int64_t({d3})+{tile_rows - 1})/{tile_rows})*"
+            f"{(channels + tile_columns - 1) // tile_columns}"
+            for (_, channels, d3), _ in group_items
+        )
 
-    zero_output = sum(c * d for _, c, d in groups) != meta["out_dim"] or any(
+    output_tiles_host = output_tiles("x.size(0)")
+    output_tiles_device = output_tiles("num_items")
+
+    output_holes = sum(c * d for _, c, d in groups) != meta["out_dim"]
+    zero_output = output_holes or any(
         sum(s["path_channels"] for s in specs) > 256 for specs in groups.values()
+    )
+    split_reduction = output_holes or (
+        (zero_output or len(products) > 1) and meta.get("adaptive_split_k", True)
     )
     vector_width = 2
     vector_weights = all(
@@ -1260,13 +1298,13 @@ def make_uvw_forward_shared_kernel(
         k_range = rf"""const int tiles_per_split = (k_tiles + {split_k} - 1) / {split_k};
 k_begin = split_id * tiles_per_split * TileK;
 k_end = k_begin + tiles_per_split * TileK;"""
-        if len(products) > 1:
+        if split_reduction:
             # Small output grids need more independent reductions to hide
             # latency. Balance whole K tiles across splits, avoiding empty CTAs.
-            target_tiles = UVW_TARGET_BLOCKS
+            target_tiles = meta["multiprocessors"] * UVW_GEMM_TARGET_BLOCKS_PER_SM
             k_tiles = max(1, (group_k + tile_reduction - 1) // tile_reduction)
-            cuda_splits = f"min(Index({k_tiles}), max(Index({split_k}), ({target_tiles} + output_tiles - 1) / max(Index(1), output_tiles)))"
-            host_splits = f"std::min<int64_t>({k_tiles}, std::max<int64_t>({split_k}, ({target_tiles} + ({row_tiles}) - 1) / std::max<int64_t>(1, ({row_tiles}))))"
+            cuda_splits = f"min(Index({k_tiles}), max(Index({split_k}), ({target_tiles} + all_output_tiles - 1) / max(Index(1), all_output_tiles)))"
+            host_splits = f"std::min<int64_t>({k_tiles}, std::max<int64_t>({split_k}, ({target_tiles} + ({output_tiles_host}) - 1) / std::max<int64_t>(1, ({output_tiles_host}))))"
             # A split endpoint fits the path, while its pre-division product
             # can require a wider integer. Keep ordinary generated code intact.
             tile_product = (
@@ -1318,8 +1356,8 @@ k_end = k_begin + tiles_per_split * TileK;"""
         vector_width=vector_width,
         b_pointer_cases=b_pointer_cases,
     )
-    # The current barrier protects the other buffer before its next write.
-    # Narrow tiles retain their original copy/compute ordering.
+    # The next tile can begin writing before other warps finish reading.
+    # Alternate both operands across adjacent K tiles.
     if prefetch_weights and vector_weights:
         first_weights = make_weight_loads(
             "k_begin",
@@ -1361,7 +1399,7 @@ for (Index tile_k = k_begin; tile_k < k_end; tile_k += TileK) {{
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int local_row = (warp >> 1) * 16 + (lane >> 2);
-    const int local_column = (warp & 1) * 32;
+    const int local_column = (warp & 1) * (TileN / 2);
     #pragma unroll
     for (int k = 0; k < TileK; k += 16) {{
         double a[8];
@@ -1369,7 +1407,7 @@ for (Index tile_k = k_begin; tile_k < k_end; tile_k += TileK) {{
         for (int i = 0; i < 8; ++i)
             a[i] = shared_a[stage][(local_row + (i & 1) * 8) * TileK + ((k + (lane & 3) + (i >> 1) * 4) ^ ((local_row & 3) << 2))];
         #pragma unroll
-        for (int n = 0; n < 4; ++n) {{
+        for (int n = 0; n < TileN / 16; ++n) {{
             double b[4];
             #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -1425,9 +1463,10 @@ __global__ __launch_bounds__({threads}, {4 if limit_registers else 2}) void {ker
     Index k_end = 0;
     Index cursor = 0;
     bool found = false;
+    {f"const Index all_output_tiles = Index({output_tiles_device});" if split_reduction else ""}
 {indent(dedent(chr(10).join(task_mapping)), "    ")}
 
-    double accumulators[4][4] = {{}};
+    double accumulators[TileN / 16][4] = {{}};
 {indent(product_open, "    ")}
 {indent(tile_loop, "        ")}
 
@@ -1435,11 +1474,11 @@ __global__ __launch_bounds__({threads}, {4 if limit_registers else 2}) void {ker
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     #pragma unroll
-    for (int n = 0; n < 4; ++n) {{
+    for (int n = 0; n < TileN / 16; ++n) {{
         #pragma unroll
         for (int i = 0; i < 4; ++i) {{
             const Index logical_row = tile_row + (warp >> 1) * 16 + (lane >> 2) + (i >> 1) * 8;
-            const int column = tile_column + (warp & 1) * 32 + n * 8 + (lane & 3) * 2 + (i & 1);
+            const int column = tile_column + (warp & 1) * (TileN / 2) + n * 8 + (lane & 3) * 2 + (i & 1);
             if (logical_row < num_items * int64_t(d3) && column < out_channels) {{
                 Index item;
                 int component;
@@ -1482,7 +1521,7 @@ at::Tensor launch(at::Tensor x,at::Tensor y,at::Tensor w) {{
     const int64_t items=x.size(0);
     auto out=at::empty({{items,int64_t({meta['out_dim']})}},x.options());
     if(items==0) return out;
-    // Resolve the registered function before CUDA 12.8's first launch.
+    // Resolve the kernel before launching on a new device.
     static thread_local int prepared_device=-1;
     if(prepared_device != x.get_device()) {{
         cudaFuncAttributes attributes;
@@ -1574,37 +1613,48 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {{m.def("launch",&launch);}}
 
 
 def run(op, x, edge_attr, weight):
-    # Only per-item weights change their channel tile with the batch size.
+    device = x.device
+    properties = get_device_properties(device)
+    target_rows = 2 * properties.multi_processor_count * (UVW_THREADS // properties.warp_size)
+    # Per-item weights use a wider channel tile once there are enough rows.
     large_batch = (
         op.weight_mode == "external"
         and op.wide_forward
-        and x.size(0) >= UVW_FWD_LARGE_BATCH_THRESHOLD
+        and x.size(0) >= target_rows
     )
-    device = x.get_device()
-    if device != op.arch_device:
-        op.arch = get_cuda_arch(x.device)
-        op.arch_device = device
-    key = op.arch, 0, (), large_batch, device
+    # Use static reduction sizes when the dense output already fills the grid.
+    saturated = (
+        op.weight_mode == "shared" and op.compute_dtype is torch.float64
+        and x.size(0) * op.meta["out_dim"] >= (
+            properties.multi_processor_count * UVW_GEMM_TARGET_BLOCKS_PER_SM
+            * FP64_TILE_ROWS * gemm_channel_tile(op.meta["out_dim"])
+        )
+    )
+    arch = get_cuda_arch(device)
+    key = arch, 0, (), large_batch or saturated, device.index
     launch = op.kernels.get(key)
     if launch is None:
         dtype_tag = "fp64" if op.compute_dtype == torch.float64 else "fp32"
         kernel_meta = {
             **op.meta,
-            "multiprocessors": get_device_properties(x.device).multi_processor_count,
+            "multiprocessors": properties.multi_processor_count,
+            "adaptive_split_k": not saturated,
+            # Leave most registers available for CG and weight lookahead.
+            "accumulator_limit": registers_per_thread(properties, UVW_THREADS, 8) // 6,
         }
         source = (
-            make_uvw_forward_shared_source(kernel_meta, arch=op.arch)
+            make_uvw_forward_shared_source(kernel_meta, arch=arch)
             if op.weight_mode == "shared"
             else make_uvw_forward_external_source(
-                op.meta,
-                arch=op.arch,
+                kernel_meta,
+                arch=arch,
                 tile_channels=64 if op.wide_forward and not large_batch else 128,
             )
         )
         extension = load_cuda_extension(
             f"lunatp_uvw_fwd_{op.weight_mode}_fused_{dtype_tag}",
             source,
-            arch=op.arch,
+            arch=arch,
             use_fast_math=False,
             index_bits=op.index_bits,
         )

@@ -16,7 +16,7 @@ from .utils import (
     CUDA_OPERANDS,
     BACKWARD_OUTPUTS,
     FP64_PATH_LEAF_TERM_LIMIT,
-    SHARED_MEMORY_BYTES,
+    SOURCE_EDGE_WIDTH_LIMIT,
 )
 from . import double_backward as double_backward_cuda
 from . import triple_backward as triple_backward_cuda
@@ -36,6 +36,7 @@ def emit_path_contractions(
     consume_q=False,
     resident_values=None,
     source_axis_first=False,
+    stream_edge_axis=False,
 ):
     """Emit only the Q/Z contractions consumed by the selected output roles.
 
@@ -311,6 +312,7 @@ def emit_path_contractions(
             with_env=with_env,
             need_grad_env=need_grad_env,
             source_axis_first=source_axis_first,
+            stream_edge_axis=stream_edge_axis,
         )
         if result is not None:
             return result
@@ -659,6 +661,7 @@ def make_source_edge_kernel(
     order,
     parameters,
     *,
+    limits,
     outputs,
     with_env,
     with_l0,
@@ -671,6 +674,11 @@ def make_source_edge_kernel(
     node_stride=None,
     accumulated_edges=(),
     resident_blocks=None,
+    base_workers,
+    source_workers=None,
+    wide_workers=None,
+    stream_edge_gradients=False,
+    locality_warp_threshold=0,
     source_names,
 ):
     """Own complete edge derivatives in the same traversal as source gradients.
@@ -708,10 +716,7 @@ def make_source_edge_kernel(
         )
     ):
         return make_scalar_source_kernel(op, parameters, paths, scalar, kernel_suffix, source_names)
-    # Short first-order programs amortize two neighboring-edge workers.
-    workers = (
-        2 if order == 1 and op.source_edge_width <= 32 else int(op.source_edge_workers)
-    )
+    workers = wide_workers or source_workers or base_workers
     shared_inputs = order == 2 and node_offsets is not None and workers in (2, 4)
     threads = 128 if workers == 1 else 32 * workers
     tasks_per_block = 4 if workers == 1 else 1
@@ -728,13 +733,23 @@ def make_source_edge_kernel(
         and not with_l0
         and set(outputs) == {"x", "y", "w", "g"}
         and source_width >= 9
-        and 32 * source_width * (workers + 2) * 8 <= SHARED_MEMORY_BYTES
+        and 32 * source_width * (workers + 2) * 8 <= limits.shared_bytes
     ):
         shared_inputs = True
     x_indices = {key: i for i, (key, _) in enumerate(x_groups)}
     y_indices = {key: i for i, (key, _) in enumerate(y_groups)}
+    if stream_edge_gradients:
+        edge_path_groups = [[paths[local] for local, _ in group] for _, group in y_groups]
+        first_edge_paths = {group[0][0] for group in edge_path_groups}
+        last_edge_paths = {group[-1][0] for group in edge_path_groups}
+        paths = [path for group in edge_path_groups for path in group]
     node_roles = [n for n in ("x", "rx") if n in outputs]
     edge_roles = [n for n in ("y", "ry") if n in outputs]
+    wide_fp32_bundle = (
+        order == 3 and scalar == "float" and workers == 4
+        and node_offsets is not None and not with_env and not with_l0
+        and len(node_roles) == len(edge_roles) == 2
+    )
     env_roles = [n for n in ("e", "re") if n in outputs]
     edge_width = max(component_width for (_, component_width, _), _ in y_groups)
     coalesced_first = (
@@ -745,12 +760,12 @@ def make_source_edge_kernel(
         and set(outputs) == {"x", "y", "w"}
         and len(y_groups) > 1
         and threads * (edge_width + source_width) * (8 if scalar == "double" else 4)
-        <= SHARED_MEMORY_BYTES
+        <= limits.shared_bytes
     )
     if (
         order == 3
         and scalar == "double"
-        and workers in (2, 4)
+        and workers in (2, 4, 8)
         and node_roles
         and all(role in outputs for role in ("y", "ry", "w", "rw"))
         and not with_env
@@ -759,30 +774,66 @@ def make_source_edge_kernel(
         * source_width
         * (workers * len(node_roles) + 3)
         * (8 if scalar == "double" else 4)
-        <= SHARED_MEMORY_BYTES
+        <= limits.shared_bytes
     ):
         shared_inputs = True
+    if (
+        order == 3 and scalar == "float" and workers in (2, 4)
+        and node_offsets is not None and source_width >= 12 and node_roles
+        and 32 * source_width * (workers * len(node_roles) + 3) * 4 <= limits.shared_bytes
+    ):
+        shared_inputs = True
+    tail = channels % 32
+    narrow_tail = (
+        0 < tail <= 16 and workers > 1 and source_workers is not None
+        and not with_l0 and not with_env and not coalesced_first
+        and (not shared_inputs or (order == 3 and scalar == "double"))
+    )
+    tail_shift = (tail - 1).bit_length()
     tiles = (channels + 31) // 32
+    source_locality = (
+        locality_warp_threshold
+        and source_width <= SOURCE_EDGE_WIDTH_LIMIT
+        and tiles * workers >= locality_warp_threshold
+    )
     task = (
         "Index(blockIdx.x) * 4 + (threadIdx.x >> 5)"
         if workers == 1
         else "Index(blockIdx.x)"
     )
     lines = []
+    shared_node_sums = (
+        stream_edge_gradients and scalar == "double" and workers > 1
+        and not narrow_tail and len(node_roles) == 2 and source_width >= 12
+    )
+    source_slots = {}
+    if shared_node_sums:
+        # Each lane keeps its long-lived gradient sums in the final reduction
+        # slots. A path only reloads the source slice it updates.
+        lines.append(f"__shared__ volatile {scalar} source_sums[{threads * source_width * 2}];")
+        slot = 0
+        for key, _ in x_groups:
+            source_slots[key] = slot
+            slot += key[1]
     if coalesced_first:
         lines.append(f"__shared__ {scalar} edge_stores[{threads * edge_width}];")
     if workers > 1:
         lines.append("const int neighbor_worker = threadIdx.x >> 5;")
-    for role in node_roles:
+    for role_index, role in enumerate(node_roles):
         for group, ((_, dimension, _), _) in enumerate(x_groups):
             for component in range(dimension):
-                lines.append(f"{scalar} acc_{role}_{group}_{component} = 0.0;")
+                if shared_node_sums:
+                    start = role_index * source_width + source_slots[x_groups[group][0]]
+                    lines.append(f"source_sums[{start + component} * {threads} + threadIdx.x] = 0.0;")
+                else:
+                    lines.append(f"{scalar} acc_{role}_{group}_{component} = 0.0;")
     # All neighbor warps share one invariant node/channel feature slice.
     # Volatile shared loads bound its register lifetime to the current path.
     resident_values = {}
     if shared_inputs:
         width = sum(component_width for (_, component_width, _), _ in x_groups)
         source_roles = ("x", "rx", "bx") if order == 3 else ("x", "rx")
+        zero = float_literal(0.0, op.compute_dtype) if wide_fp32_bundle else "0.0"
         lines.append(
             f"__shared__ volatile {scalar} source_inputs[{32 * len(source_roles) * width}];"
         )
@@ -794,18 +845,24 @@ def make_source_edge_kernel(
                     address = f"Index(s) * {op.in1_dim} + {offset} + u * {dimension} + {component}"
                     pointer = CUDA_OPERANDS.get(role, role)
                     lines.append(
-                        f"    source_inputs[{slot} * 32 + lane] = u < {channels} ? __ldg({pointer} + {address}) : 0.0;"
+                        f"    source_inputs[{slot} * 32 + lane] = u < {channels} ? __ldg({pointer} + {address}) : {zero};"
                     )
                     resident_values[(group, role + str(component))] = (
                         f"source_inputs[{slot} * 32 + lane]"
                     )
                     slot += 1
         lines += ["}", "__syncthreads();"]
-    begin = "src_rowptr[s]" + (" + neighbor_worker" if workers > 1 else "")
-    step = f"p += {workers}" if workers > 1 else "++p"
+    begin = "src_rowptr[s]" + (
+        " + (threadIdx.x >> subwarp_shift)" if narrow_tail
+        else " + neighbor_worker" if workers > 1 else ""
+    )
+    step = (
+        f"p += {threads} >> subwarp_shift" if narrow_tail
+        else f"p += {workers}" if workers > 1 else "++p"
+    )
     node_setup = "\n".join(lines) + "\n" if lines else ""
     lines = []
-    for role in edge_roles:
+    for role in () if stream_edge_gradients else edge_roles:
         for group, ((_, dimension, _), _) in enumerate(y_groups):
             for component in range(dimension):
                 lines.append(f"{scalar} acc_{role}_{group}_{component} = 0.0;")
@@ -814,7 +871,22 @@ def make_source_edge_kernel(
     for path, spec in paths:
         x_key = int(spec["x_offset"]), int(spec["d1"]), int(spec["channels"])
         y_key = int(spec["y_offset"]), int(spec["d2"]), int(spec["channels"])
+        y_index = y_indices[y_key]
+        if stream_edge_gradients and path in first_edge_paths:
+            for role in edge_roles:
+                for component in range(y_key[1]):
+                    lines.append(f"{scalar} acc_{role}_{y_index}_{component} = 0.0;")
         lines.append(f"""if (u < {int(spec["channels"])}) {{""")
+        if shared_node_sums:
+            shared_values = [
+                (
+                    f"acc_{role}_{x_indices[x_key]}_{component}",
+                    f"source_sums[{role_index * source_width + source_slots[x_key] + component} * {threads} + threadIdx.x]",
+                )
+                for role_index, role in enumerate(node_roles)
+                for component in range(x_key[1])
+            ]
+            lines.extend(f"    {scalar} {name} = {slot};" for name, slot in shared_values)
         targets = {}
         for output in BACKWARD_OUTPUTS:
             role = output.removeprefix("g")
@@ -849,11 +921,12 @@ def make_source_edge_kernel(
                 }
                 if shared_inputs
                 else None,
-                source_axis_first=(
+                source_axis_first=stream_edge_gradients or (
                     node_offsets is not None
                     and order != 3
                     and (order != 2 or scalar == "double" or resident_blocks == 3)
                 ),
+                stream_edge_axis=stream_edge_gradients,
             ), '    ')
         )
         if raw and with_env:
@@ -865,13 +938,22 @@ def make_source_edge_kernel(
             lines.append(
                 textwrap.indent(emit_path_contractions(op, spec, path, order, raw_targets, raw_l0=True), '    ')
             )
+        if shared_node_sums:
+            lines.extend(f"    {slot} = {name};" for name, slot in shared_values)
         for role in ("w", "rw"):
             if role in outputs and spec["has_weight"]:
                 lines.append(
                     f"""    out_{role}[Index(edge) * {op.weight_numel} + {int(spec["weight_offset"])} + u] = acc_{role};"""
                 )
         lines.append("}")
-    for role in edge_roles:
+        if stream_edge_gradients and path in last_edge_paths:
+            offset, dimension, channels = y_key
+            for role in edge_roles:
+                for component in range(dimension):
+                    lines.append(
+                        f"if (u < {channels}) out_{role}[Index(edge) * {op.in2_dim} + {offset} + u * {dimension} + {component}] = acc_{role}_{y_index}_{component};"
+                    )
+    for role in () if stream_edge_gradients else edge_roles:
         for group, ((offset, dimension, channels), _) in enumerate(y_groups):
             operation = (
                 "+=" if (offset, dimension, channels) in accumulated_edges else "="
@@ -928,8 +1010,18 @@ partial_{role}[Index(edge) * {env_parts} + {tile_offset} + tile] = acc_{role};""
         for component in range(dimension)
     ]
     if workers > 1:
-        lines.append(f"__shared__ {scalar} source_sums[{threads * len(components)}];")
+        if not shared_node_sums:
+            lines.append(f"__shared__ {scalar} source_sums[{threads * len(components)}];")
         for index, (role, group, component, _, _, _) in enumerate(components):
+            if shared_node_sums:
+                continue
+            accumulator = f"acc_{role}_{group}_{component}"
+            if narrow_tail:
+                lines.extend((
+                    "#pragma unroll",
+                    "for (int shift = 16; shift >= subwarp_width; shift >>= 1)",
+                    f"    {accumulator} += __shfl_down_sync(0xffffffff, {accumulator}, shift);",
+                ))
             lines.append(
                 f"source_sums[{index} * {threads} + threadIdx.x] = acc_{role}_{group}_{component};"
             )
@@ -944,7 +1036,7 @@ partial_{role}[Index(edge) * {env_parts} + {tile_offset} + tile] = acc_{role};""
         store = f"out_{role}[Index(s) * {stride} + {offset} + u * {dimension} + {component}] = {value};"
         if workers > 1:
             lines.append(
-                r"""if (neighbor_worker == 0 && u < {channels}) {{
+                r"""if (neighbor_worker == 0 && u < {channels}{subwarp_guard}) {{
     {scalar} {value} = 0.0;
 #pragma unroll
     for (int worker = 0; worker < {workers}; ++worker)
@@ -952,6 +1044,7 @@ partial_{role}[Index(edge) * {env_parts} + {tile_offset} + tile] = acc_{role};""
 {store}
 }}""".format(
                     channels=channels,
+                    subwarp_guard=" && lane < subwarp_width" if narrow_tail else "",
                     scalar=scalar,
                     value=value,
                     workers=workers,
@@ -969,12 +1062,30 @@ partial_{role}[Index(edge) * {env_parts} + {tile_offset} + tile] = acc_{role};""
     # Two requested node-feature families retain both complete angular slices.
     if resident_blocks is None:
         resident_blocks = (
-            2
+            1
+            if wide_workers is not None
+            else 2
             if scalar == "double"
             or order in (1, 2)
             or (len(node_roles) > 1 and len(components) > 8)
             else 4
         )
+    # Two node-gradient families need room for their live FP32 accumulators.
+    if order == 3 and source_workers is not None:
+        resident_blocks = min(resident_blocks, max(1, limits.block_threads // (2 * threads)))
+    if wide_fp32_bundle:
+        # Wide FP32 bundles need another CTA to hide gathers from the source CSR.
+        resident_blocks = max(resident_blocks, limits.shared_blocks_per_sm)
+    source_node = "const int s = source_node_order ? __ldg(source_node_order + rank) : rank;"
+    if source_locality:
+        # Keep the longest CSR rows first when they dominate the traversal.
+        source_node = r"""int s = rank;
+    if (source_node_order) {
+        const int longest = __ldg(source_node_order);
+        const Index degree = src_rowptr[longest + 1] - src_rowptr[longest];
+        if (degree / 4 > num_edges / num_nodes)
+            s = __ldg(source_node_order + rank);
+    }"""
     return (
         r"""__global__ __launch_bounds__({threads}, {resident_blocks})
 void {name}({parameters}) {{
@@ -983,9 +1094,9 @@ void {name}({parameters}) {{
     if (task >= Index(num_nodes) * {tiles}) return;
     const int lane = threadIdx.x & 31;
     const int tile = int(task % {tiles});
-    const int u = tile * 32 + lane;
+    {lane_setup}
     const int rank = int(task / {tiles});
-    const int s = source_node_order ? __ldg(source_node_order + rank) : rank;
+    {source_node}
 {node_setup}
     for (Index p = {begin}; p < src_rowptr[s + 1]; {step}) {{
         const Index edge = __ldg(edge_ids + p);
@@ -997,7 +1108,7 @@ void {name}({parameters}) {{
 }}
 """.format(
             threads=threads,
-            resident_blocks=resident_blocks,
+            resident_blocks=min(resident_blocks, limits.block_threads // threads),
             name=name,
             parameters=parameters,
             null_declarations=textwrap.indent("\n".join(
@@ -1005,6 +1116,13 @@ void {name}({parameters}) {{
                 for name in ("re", "se", "grad_l0", "sl0") if name not in source_names
             ), '    '),
             task=task,
+            source_node=source_node,
+            lane_setup=(
+                f"const int subwarp_shift = tile == {tiles - 1} ? {tail_shift} : 5;\n"
+                "    const int subwarp_width = 1 << subwarp_shift;\n"
+                "    const int u = tile * 32 + (lane & (subwarp_width - 1));"
+                if narrow_tail else "const int u = tile * 32 + lane;"
+            ),
             tiles=tiles,
             node_setup=textwrap.indent(node_setup, "    "),
             begin=begin,

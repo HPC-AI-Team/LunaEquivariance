@@ -6,7 +6,10 @@ from collections import Counter, defaultdict
 
 import torch
 
-from .....utils.extension import get_cuda_arch
+from .....utils.extension import get_cuda_arch, get_device_properties
+from ....utils.runtime import (
+    CUDA_FP32_TO_FP64_THROUGHPUT_RATIO, get_cuda_device_attribute, get_max_block_threads,
+)
 
 
 FORWARD_SPLIT_CHANNELS = 256
@@ -14,8 +17,8 @@ NODE_NEIGHBOR_SPLITS = 16
 BACKWARD_NEIGHBOR_SPLITS = 16
 BACKWARD_PATH_TILE = 32
 MAX_OUTPUT_SPLITS = 4
-TARGET_OUTPUT_BLOCKS = 1024
-MAX_WEIGHT_BLOCKS = 4096
+OUTPUT_BLOCKS_PER_SM = 8
+WEIGHT_BLOCKS_PER_SM = 32
 MAX_WEIGHT_SPLITS = 128
 MIN_WEIGHT_SPLITS = 8
 WEIGHT_SPLIT_NODES = 128
@@ -88,7 +91,7 @@ def get_uvw_conv_tr_layout(meta, program, outputs, spec):
     while columns > 8 and len(plan["r"]) * d1 * (columns // 8) > 32:
         columns //= 2
     shared_bytes = (len(plan["t"]) + 4 * len(plan["r"])) * d1 * columns * 4
-    if len(plan["r"]) * d1 * (columns // 8) > 32 or shared_bytes > 47 * 1024:
+    if len(plan["r"]) * d1 * (columns // 8) > 32 or shared_bytes > meta["shared_limit"]:
         return None
     return dict(column_tile=columns, path_tile=128, threads=128, shared_bytes=shared_bytes)
 
@@ -117,7 +120,8 @@ def get_uvw_conv_tr_grid_tasks(meta):
     return maximum
 
 
-def get_uvw_conv_backward_layout(meta, program, outputs, *, allow_unsupported=False):
+def get_uvw_conv_backward_layout(meta, program, outputs, *, shared_limit, source_rows=False,
+                                 allow_unsupported=False):
     """Fit native CTA scratch; index planning may accept an unsupported layout."""
     w_outputs = {key: pairs for key, pairs in program["w"].items() if key in outputs}
     x_outputs = {key: pairs for key, pairs in program["x"].items() if key in outputs}
@@ -134,8 +138,14 @@ def get_uvw_conv_backward_layout(meta, program, outputs, *, allow_unsupported=Fa
     z_stride += int(z_stride % 2 == 0)
     edge_elements = len(y_outputs) * max(spec["edge_channels"] * spec["d2"] for spec in specs) + len(e_outputs)
     scalar_bytes = 8 if meta.get("dtype") == torch.float64 else 4
-    budget = (48 * 1024 - 1024) // scalar_bytes
+    budget = shared_limit // scalar_bytes
     path_tile, column_tile, groups = 128, 128, 16
+    if not source_rows:
+        max_paths = max(spec["path_channels"] for spec in specs)
+        path_tile = min(path_tile, max(32, 1 << (max_paths - 1).bit_length()))
+        if products:
+            while column_tile > 8 and components * (min(column_tile, columns) // 8) * scalar_bytes > 128:
+                column_tile //= 2
     while True:
         partial_stride = min(column_tile, columns) * components
         partial_stride += 8 * int((partial_stride // 8) % 2 == 0)
@@ -153,27 +163,34 @@ def get_uvw_conv_backward_layout(meta, program, outputs, *, allow_unsupported=Fa
         else:
             if allow_unsupported:
                 return None
-            raise ValueError("UVW convolution backward scratch exceeds 48 KiB with one path and one group")
+            raise ValueError(f"UVW convolution backward needs {elements * scalar_bytes} bytes of shared memory, "
+                             f"but the CTA budget is {shared_limit} bytes")
     return dict(path_tile=path_tile, column_tile=column_tile, groups=groups,
                 threads=groups * 8, components=components, z_stride=z_stride,
                 partial_stride=partial_stride, shared_bytes=elements * scalar_bytes)
 
 
-def get_uvw_conv_backward_grid_tasks(meta):
-    """Conservatively bound native backward work for index planning."""
-    from ....utils.contractions import PROGRAMS, ENV_PROGRAMS
-
+def get_uvw_conv_backward_grid_tasks(meta, shared_limit=None):
+    """Bound the native backward grid, optionally using the device's tile budget."""
     specs = meta["generated_specs"]
     tasks = sum((spec["path_channels"] + BACKWARD_PATH_TILE - 1) // BACKWARD_PATH_TILE for spec in specs)
     groups = {}
     for spec in specs:
         groups.setdefault(spec["d3"], []).append(spec)
+    if shared_limit is None:
+        # Even a tile of one path cannot exceed this many tasks per group.
+        group_tasks = (sum(spec["path_channels"] for spec in group) for group in groups.values())
+        return BACKWARD_NEIGHBOR_SPLITS * max(tasks, max(group_tasks, default=0))
+
+    from ....utils.contractions import PROGRAMS, ENV_PROGRAMS
+
     for group_specs in groups.values():
         group_meta = {**meta, "generated_specs": group_specs}
         for programs in (PROGRAMS, ENV_PROGRAMS):
             for program in programs.values():
                 layout = get_uvw_conv_backward_layout(
-                    group_meta, program, program["outputs"], allow_unsupported=True,
+                    group_meta, program, program["outputs"],
+                    shared_limit=shared_limit, allow_unsupported=True,
                 )
                 # Subsets may still fit; one path per task bounds any supported tile.
                 tile = layout["path_tile"] if layout is not None else 1
@@ -222,26 +239,50 @@ def get_uvw_conv_weight_layout(specs):
     return ordered, rows, spec_to_group
 
 
-def set_arch(op, device_index):
-    if device_index == op.arch_device:
-        return
-    device = torch.device("cuda", device_index)
-    arch = get_cuda_arch(device)
-    op.arch_device = device_index
-    if arch == op.arch:
-        return
-    # Native functions belong to their architecture. Changing devices
-    # selects a separate extension cache and prepares its own contractions.
-    op.arch = arch
-    reset_launch_caches(op)
+class DeviceKernels:
+    """Launch configuration and cached kernels for one input device."""
+
+    def __init__(self, op, device):
+        self.arch = get_cuda_arch(device)
+        properties = get_device_properties(device)
+        block_threads = get_max_block_threads(device.index, properties)
+        full_rate_fp64 = False
+        if op.compute_dtype == torch.float64:
+            ratio = get_cuda_device_attribute(device.index, CUDA_FP32_TO_FP64_THROUGHPUT_RATIO)
+            full_rate_fp64 = 0 < ratio <= torch.float64.itemsize // torch.float32.itemsize
+        self.meta = dict(
+            op.meta,
+            multiprocessors=properties.multi_processor_count,
+            register_bytes=properties.regs_per_multiprocessor * torch.int32.itemsize // block_threads,
+            shared_limit=properties.shared_memory_per_block,
+            full_rate_fp64=full_rate_fp64,
+        )
+        self.fp64_mma = op.weight_mode == "shared" and full_rate_fp64
+        self.backward_node_limit = None
+
+        self.forward = None
+        self.envelope_forward = None
+        self.external = {}
+        self.envelope_backward = {}
+        self.input_gradient = None
+        self.node_contraction = None
+        self.weight_contraction = None
+        self.output_contraction = None
 
 
-def reset_launch_caches(op):
-    op.fused_forward = None
-    op.external_kernels = {}
-    op.output_contraction = None
-    op.node_contraction = None
-    op.input_gradient = None
-    op.weight_contraction = None
-    op.envelope_forward = None
-    op.envelope_backward_kernels = {}
+def get_device_kernels(op, device):
+    cache = op._device_kernels
+    kernels = cache.get(device)
+    if kernels is None:
+        kernels = cache.setdefault(device, DeviceKernels(op, device))
+    return kernels
+
+
+def get_backward_node_limit(op, device):
+    if op.weight_mode == "shared":
+        return op.index_node_limit
+    kernels = get_device_kernels(op, device)
+    if kernels.backward_node_limit is None:
+        tasks = get_uvw_conv_backward_grid_tasks(op.meta, kernels.meta["shared_limit"])
+        kernels.backward_node_limit = ((1 << 31) - 1) // max(tasks, 1)
+    return kernels.backward_node_limit

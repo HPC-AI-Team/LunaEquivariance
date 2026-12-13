@@ -280,3 +280,35 @@ def flat_coverage(specs, total_dim, offset_key, component_key):
     if covered < total_dim:
         holes.append((covered, total_dim))
     return holes, overlaps
+
+
+def emit_warp_channel_stores(values, target, offset, component_offset=0, *, scalar="float", components_per_tile=32):
+    """Reduce a complete warp into consecutive lanes of the edge output."""
+    lines = []
+    zero = "0.0f" if scalar == "float" else "0.0"
+    for first in range(0, len(values), components_per_tile):
+        count = min(components_per_tile, len(values) - first)
+        width = 1 << (count - 1).bit_length()
+        outputs = values[first:first + count] + [zero] * (width - count)
+        lines.append("{")
+        stride = 1
+        while len(outputs) > 1:
+            lines.append(f"    const bool upper_{stride} = (lane & {stride}) != 0;")
+            reduced = []
+            for pos in range(0, len(outputs), 2):
+                left, right = outputs[pos:pos + 2]
+                value = f"edge_sum_{stride}_{pos // 2}"
+                lines.append(
+                    f"    const {scalar} {value} = (upper_{stride} ? {right} : {left})"
+                    f" + __shfl_xor_sync(0xffffffff, upper_{stride} ? {left} : {right}, {stride});"
+                )
+                reduced.append(value)
+            stride *= 2
+            outputs = reduced
+        lines.append(f"    {scalar} edge_sum = {outputs[0]};")
+        for stride in (16, 8, 4, 2, 1):
+            if stride >= width:
+                lines.append(f"    edge_sum += __shfl_down_sync(0xffffffff, edge_sum, {stride});")
+        lines.append(f"    if (lane < {count}) {target}[{offset} + {component_offset + first} + lane] = edge_sum;")
+        lines.append("}")
+    return lines

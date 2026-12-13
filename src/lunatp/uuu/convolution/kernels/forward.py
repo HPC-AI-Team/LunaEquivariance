@@ -142,16 +142,22 @@ def make_grouped_forward_partition(
     partition,
     *,
     emit_path_contractions,
+    shared_limit,
     with_env=False,
     group_axis="x",
     packed_x=False,
     share_basis=False,
+    neighbor_workers=2,
+    prefetch_edges=False,
 ):
     """Bound instruction footprint and register state to one input-irrep family."""
     scalar = "double" if op.compute_dtype == torch.float64 else "float"
-    workers, threads = 2, 64
     total_tiles = sum((channels + 31) // 32 for (_, _, _, channels), _ in groups)
     max_live = max(sum(int(spec["d3"]) for _, spec in paths) for _, paths in groups)
+    element_bytes = 8 if scalar == "double" else 4
+    shared_bytes = 32 * neighbor_workers * max_live * element_bytes
+    workers = neighbor_workers if shared_bytes <= shared_limit else 2
+    threads = 32 * workers
     cases, decode, base = [], [], 0
     for group, ((x_offset, _, d1, channels), paths) in enumerate(groups):
         width = (channels + 31) // 32
@@ -169,6 +175,12 @@ def make_grouped_forward_partition(
         for (Index edge = dst_rowptr[node] + neighbor_worker; edge < dst_rowptr[node + 1]; edge += {workers}) {{
             const int s = __ldg(src + edge);
 """.format(channels=channels, workers=workers))
+        if prefetch_edges and len(paths) > 1:
+            lines += [
+                f"            const Index next_edge = edge + {workers};",
+                "            if (next_edge < dst_rowptr[node + 1])",
+                f'                asm volatile("prefetch.global.L2 [%0];" :: "l"(y + next_edge * {op.in2_dim} + {x_offset} + u * {d1}));',
+            ]
         if group_axis == "x":
             for i in range(d1):
                 address = (

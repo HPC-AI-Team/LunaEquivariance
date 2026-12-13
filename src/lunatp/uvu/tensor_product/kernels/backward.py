@@ -3,16 +3,24 @@
 from collections import defaultdict
 from collections.abc import Mapping
 from textwrap import indent
+
 import torch
+
 from ....utils.cg import weight_channel_offset
+from ....utils.layout import build_signed_ij_classes
 from .....utils.precision import cuda_source_for_dtype, float_literal
 from ....utils.contractions import INPUTS, OUTPUT_SHAPES, PROGRAMS
 from ....utils.runtime import DERIVATIVE_STREAM_SOURCE
 from .utils import (
+    SHARED_WEIGHT_PARTIAL_BYTES,
     SHARED_WEIGHT_ROWS,
-    UVU_FUSED_REGISTER_BUDGET,
-    make_grid_source,
+    emit_grouped_y_sum,
     get_uvu_launch_config,
+    grouped_g_slots,
+    subwarp_channels,
+    make_grid_source,
+    tile_uvu_y_paths,
+    use_warp_y_reduce,
 )
 
 
@@ -43,11 +51,16 @@ def make_uvu_backward_source(
     # Group long path lists to reduce repeated edge-gradient atomics.
     use_grouped_y = len(specs) >= 32
     use_y_block_reduce = len(channel_set) == 1 or max_channels <= 128
-    scope_uniform_y = weight_mode == "external" and channel_set == {128}
     enable_shared_weight_reduce = weight_mode == "shared" and (
         max_channels >= 128 or not use_grouped_y
     )
     x_channel_tile, x_threads, x_min_blocks = get_uvu_launch_config(max_channels)
+    x_rows = 1
+    if max_channels <= 32:
+        x_channel_tile = subwarp_channels(max_channels)
+        x_rows = 32 // x_channel_tile
+        x_min_blocks = x_threads * x_min_blocks // 32
+        x_threads = 32
     if enable_shared_weight_reduce:
         spec_channel_tile, spec_threads, spec_min_blocks = get_uvu_launch_config(
             max_channels, spec_channels
@@ -57,15 +70,19 @@ def make_uvu_backward_source(
             max_channels
         )
 
-    # A grouped edge reduction cannot use more than 1024 threads. Wide
-    # irreps reuse the normal channel tile and accumulate tile contributions.
-    wide_channels = max_channels > 1024
+    scope_uniform_y = use_warp_y_reduce(meta, channel_set, spec_channel_tile, spec_threads)
+    # Wide irreps reuse the normal channel tile and accumulate tile contributions.
+    packed_lanes = subwarp_channels(max_channels)
+    packed_rows = 32 // packed_lanes
+    wide_channels = max_channels > meta["max_block_threads"]
     group_threads = spec_threads if wide_channels else (max_channels + 31) // 32 * 32
     group_u = (
         "blockIdx.z * GEN_SPEC_CHANNEL_TILE + threadIdx.x"
         if wide_channels
         else "threadIdx.x"
     )
+    if packed_rows > 1:
+        group_u = f"threadIdx.x % {packed_lanes}"
     group_tiles = (
         ", static_cast<unsigned int>((GEN_MAX_CHANNELS + GEN_SPEC_CHANNEL_TILE - 1)"
         " / GEN_SPEC_CHANNEL_TILE)"
@@ -266,12 +283,12 @@ def make_uvu_backward_source(
             lines.append("    break;")
             lines.append("}")
             yw_cases.append("\n".join(lines))
-    y_groups: dict[tuple[int, int], list[dict[str, object]]] = {}
-    if use_grouped_y:
-        for spec in specs:
-            key = (spec["y_offset"], spec["d2"])
-            y_groups.setdefault(key, []).append(spec)
-    y_group_items = sorted(y_groups.items(), key=lambda item: item[0][0])
+    word_width = 2 if meta.get("dtype") is torch.float64 else 1
+    path_words = word_width * max(s["d1"] + 2 * s["d2"] + s["d3"] for s in specs)
+    term_budget = max(768 // word_width, min(768, 16 * (meta["register_budget"] - path_words)))
+    y_group_items, split_y = tile_uvu_y_paths(specs, term_budget) if use_grouped_y else ([], False)
+    if split_y:
+        edge_allocation = "torch::zeros_like(y)"
     y_group_cases = []
     for group_idx, ((y_offset, d2), group_specs) in enumerate(y_group_items):
         lines = [f"case {group_idx}: {{"]
@@ -286,7 +303,7 @@ def make_uvu_backward_source(
                     "\n"
                 )
             )
-        for spec_idx, spec in enumerate(group_specs):
+        for spec in group_specs:
             channels = spec["channels"]
             d1 = spec["d1"]
             d3 = spec["d3"]
@@ -312,20 +329,21 @@ def make_uvu_backward_source(
             )
             if need_grad_weight and weight_mode != "shared":
                 lines.append("        float gw = 0.0f;")
-            for i_idx, j_idx, k_idx, coeff in terms:
-                i = i_idx
-                j = j_idx
-                k = k_idx
-                c = float_literal(coeff)
-                lines.extend(
-                    f"        const float cgo_{i}_{j}_{k} = {c} * go{k};\n        gy{j} = fmaf(cgo_{i}_{j}_{k}, ww * xv{i}, gy{j});".split(
-                        "\n"
-                    )
-                )
+            for j in sorted({j for _, j, _, _ in terms}):
+                lines.append(f"        float path_y{j} = 0.0f;")
+            for cls in build_signed_ij_classes(terms, spec_y_offset=0, y_name_base=0):
+                entries = cls.members[0].terms
+                expr = " + ".join(f"{float_literal(c)} * go{k}" for _, _, k, c in entries)
+                lines += ["        {", f"            const float projected = {expr};"]
+                for member in cls.members:
+                    i, j = member.i_idx, member.j_name
+                    sign = "" if member.relative_sign == 1 else "-"
+                    lines.append(f"            path_y{j} = fmaf({sign}projected, xv{i}, path_y{j});")
+                lines.append("        }")
+            for j in sorted({j for _, j, _, _ in terms}):
+                lines.append(f"        gy{j} = fmaf(ww, path_y{j}, gy{j});")
                 if need_grad_weight and weight_mode != "shared":
-                    lines.append(
-                        f"        gw = fmaf(cgo_{i}_{j}_{k} * xv{i}, yv{j}, gw);"
-                    )
+                    lines.append(f"        gw = fmaf(path_y{j}, yv{j}, gw);")
             lines.append("        if (active) {")
             if need_grad_weight and weight_mode != "shared":
                 lines.append(
@@ -333,18 +351,9 @@ def make_uvu_backward_source(
                 )
             lines.append("        }")
             lines.append("    }")
-        for j in range(d2):
-            lines.extend(
-                f"    const float gy_sum{j} = block_reduce_sum(gy{j});\n    if (threadIdx.x == 0) {{".split(
-                    "\n"
-                )
-            )
-            lines.append(
-                f"        atomicAdd(gy_out + item_y + {y_offset + j}, gy_sum{j});"
-                if wide_channels
-                else f"        gy_out[item_y + {y_offset + j}] = gy_sum{j};"
-            )
-            lines.append("    }")
+        lines.extend(emit_grouped_y_sum(
+            y_offset, d2, ('gy',), packed_lanes, group_threads, wide_channels or split_y
+        ))
         lines.append("    break;")
         lines.append("}")
         y_group_cases.append("\n".join(lines))
@@ -359,11 +368,12 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_bwd_yw_grouped_fp3
     float *__restrict__ gy_out,
     float *__restrict__ gw_out,
     int64_t num_items) {{
-    const Index n = blockIdx.x;
+    const Index n = Index(blockIdx.x) * {packed_rows} + threadIdx.x / {row_threads};
     const int group = blockIdx.y;
     const int u = {group_u};
     if (n >= num_items)
         return;
+    __shared__ float y_partial[{partial_columns}][{num_warps}];
     switch (group) {{
 {y_group_cases}
         default:
@@ -373,6 +383,10 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_bwd_yw_grouped_fp3
 """.format(
             group_threads=group_threads,
             group_u=group_u,
+            packed_rows=packed_rows,
+            row_threads=group_threads // packed_rows,
+            partial_columns=1 * max((d for (_, d), _ in y_group_items), default=1),
+            num_warps=group_threads // 32,
             y_group_cases=indent("\n".join(y_group_cases), "        "),
         )
         if use_grouped_y
@@ -395,7 +409,7 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_bwd_yw_grouped_fp3
         r"""
         auto gw_work = {gw_work_allocation};
         const dim3 group_block({group_threads});
-        const dim3 group_grid(static_cast<unsigned int>(x.size(0)), {y_group_items_count}{group_tiles});
+        const dim3 group_grid(static_cast<unsigned int>((x.size(0) + {packed_rows} - 1) / {packed_rows}), {y_group_items_count}{group_tiles});
         lunatp_uvu_bwd_yw_grouped_fp32<<<group_grid, group_block, 0, stream>>>(
             x.data_ptr<float>(),
             y.data_ptr<float>(),
@@ -408,6 +422,7 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_bwd_yw_grouped_fp3
             gw_work_allocation=gw_work_allocation,
             group_threads=group_threads,
             y_group_items_count=len(y_group_items),
+            packed_rows=packed_rows,
             group_tiles=group_tiles,
             gw_work_pointer=gw_work_pointer,
             group_weight_reduction=group_weight_reduction,
@@ -418,7 +433,8 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_bwd_yw_grouped_fp3
 
     y_shared_cases = []
     w_shared_reduce_cases = []
-    for spec_idx, spec in enumerate(specs):
+    shared_specs = specs if weight_mode == "shared" else ()
+    for spec_idx, spec in enumerate(shared_specs):
         channels = spec["channels"]
         d1 = spec["d1"]
         d3 = spec["d3"]
@@ -573,6 +589,7 @@ constexpr int GEN_NUM_X_GROUPS = {x_group_items_count};
 constexpr int GEN_NUM_SPECS = {specs_count};
 constexpr int GEN_X_CHANNEL_TILE = {x_channel_tile};
 constexpr int GEN_X_THREADS = {x_threads};
+constexpr int GEN_X_ROWS = {x_rows};
 constexpr int GEN_X_MIN_BLOCKS = {x_min_blocks};
 constexpr int GEN_SPEC_CHANNEL_TILE = {spec_channel_tile};
 constexpr int GEN_SPEC_THREADS = {spec_threads};
@@ -588,9 +605,9 @@ constexpr bool GEN_UNIFORM_CHANNELS = {uniform_channels};
     float *__restrict__ dx,
     int64_t num_items,
     bool shared_weight) {{
-    const Index n = blockIdx.x;
+    const Index n = Index(blockIdx.x) * GEN_X_ROWS + threadIdx.x / GEN_X_CHANNEL_TILE;
     const int group = blockIdx.y;
-    const int u = blockIdx.z * GEN_X_CHANNEL_TILE + threadIdx.x;
+    const int u = blockIdx.z * GEN_X_CHANNEL_TILE + threadIdx.x % GEN_X_CHANNEL_TILE;
     if (n >= num_items)
         return;
     switch (group) {{
@@ -663,7 +680,7 @@ torch::Tensor run_grad_x(torch::Tensor y, torch::Tensor weight, torch::Tensor gr
         return dx;
     const dim3 block(GEN_X_THREADS);
     const dim3 grid(
-        static_cast<unsigned int>(grad_out.size(0)),
+        static_cast<unsigned int>((grad_out.size(0) + GEN_X_ROWS - 1) / GEN_X_ROWS),
         GEN_NUM_X_GROUPS,
         static_cast<unsigned int>((GEN_MAX_CHANNELS + GEN_X_CHANNEL_TILE - 1) / GEN_X_CHANNEL_TILE));
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(grad_out.get_device());
@@ -692,7 +709,7 @@ std::vector<torch::Tensor> run_uvu_bwd(torch::Tensor x, torch::Tensor y, torch::
     const dim3 x_block(GEN_X_THREADS);
     const dim3 spec_block(GEN_SPEC_THREADS);
     const dim3 x_grid(
-        static_cast<unsigned int>(x.size(0)),
+        static_cast<unsigned int>((x.size(0) + GEN_X_ROWS - 1) / GEN_X_ROWS),
         GEN_NUM_X_GROUPS,
         static_cast<unsigned int>((GEN_MAX_CHANNELS + GEN_X_CHANNEL_TILE - 1) / GEN_X_CHANNEL_TILE));
     const dim3 spec_grid(
@@ -774,6 +791,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
         specs_count=len(specs),
         x_channel_tile=x_channel_tile,
         x_threads=x_threads,
+        x_rows=x_rows,
         x_min_blocks=x_min_blocks,
         spec_channel_tile=spec_channel_tile,
         spec_threads=spec_threads,
@@ -824,14 +842,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     return cuda_source_for_dtype(source, meta.get("dtype", torch.float32))
 
 
-def use_uvu_dx_dy_dw_fusion(meta, order):
-    """Bound cached scalars and accumulators before choosing the fused kernel."""
-    if meta.get("dtype", torch.float32) is not torch.float32 or meta["max_channels"] > 256:
-        return False
+def get_uvu_fused_geometry(meta, order, *, full_gradients=True):
+    """Size each row's channel workers from the shared state and register budget."""
     specs = meta["generated_specs"]
-    x_columns = sum(
-        d for _, d, _ in {(s["x_offset"], s["d1"], s["channels"]) for s in specs}
-    )
+    x_columns = max(s["d1"] for s in specs)
+    y_inputs = max(s["d2"] for s in specs)
     y_columns = len({s["y_offset"] + j for s in specs for _, j, _, _ in s["terms"]})
     program = PROGRAMS[order]
     xouts, youts = program["x"], program["y"]
@@ -856,10 +871,65 @@ def use_uvu_dx_dy_dw_fusion(meta, order):
         g for pairs in wouts.values() for _, g in pairs
     }
     registers = x_columns * (len(xroles) + len(xouts))
-    registers += y_columns * (len(yroles) + len(youts))
+    registers += y_inputs * len(yroles)
     registers += len(weight_roles) + len(grad_roles) + len(qforms) + len(zforms) + len(wouts)
     registers += len(xroles) + len(yroles) + 16
-    return registers <= UVU_FUSED_REGISTER_BUDGET
+    element_bytes = 8 if meta.get("dtype") is torch.float64 else 4
+    register_budget = meta["register_budget"]
+    available = max(0, register_budget * 4 // element_bytes - registers)
+    # Private shared slots hold accumulators that otherwise span all paths.
+    y_state = y_columns * len(youts)
+    g_state = len(grouped_g_slots(specs)) if forward else 0
+    stage_y = y_state > available
+    stage_g = g_state > available - (0 if stage_y else y_state)
+    shared_columns = (y_state if stage_y else 0) + (g_state if stage_g else 0)
+    # Pack more independent rows only when each path fills its channel warps.
+    row_block = 128
+    channel_warps = (meta["max_channels"] + 31) // 32
+    if order == 1 and full_gradients and meta["weight_mode"] == "external":
+        grad_columns = len({
+            (spec["out_offset"], spec["d3"], spec["channels"], k)
+            for spec in specs for _, _, k, _ in spec["terms"]
+        })
+        row_state = registers + y_state + grad_columns * len(grad_roles)
+        if (row_state * (element_bytes // 4) <= register_budget // 2
+                and y_columns * channel_warps <= 32
+                and all(spec["channels"] % 32 == 0 for spec in specs)):
+            row_block = 256
+    thread_limit = min(meta["max_block_threads"], max(row_block, channel_warps * 32))
+    if shared_columns:
+        thread_limit = min(thread_limit, meta["shared_budget"] // (shared_columns * element_bytes))
+    if thread_limit >= 32:
+        thread_limit = (thread_limit // 32) * 32
+    if meta["max_channels"] <= 32:
+        edge_threads = max(4, 1 << (meta["max_channels"] - 1).bit_length())
+    else:
+        edge_threads = min(
+            (meta["max_channels"] + 31) // 32 * 32, max(32, thread_limit)
+        )
+    edges_per_block = max(1, thread_limit // edge_threads)
+    # Subwarp rows must fill a physical warp, including the last partial row.
+    if edge_threads < 32:
+        rows_per_warp = 32 // edge_threads
+        edges_per_block = max(rows_per_warp, edges_per_block // rows_per_warp * rows_per_warp)
+    return edge_threads, edges_per_block, stage_y, stage_g, registers * (element_bytes // 4), shared_columns
+
+
+def use_uvu_dx_dy_dw_fusion(meta, order):
+    if meta["max_channels"] > 256:
+        return False
+    edge_threads, edges_per_block, _, _, registers, shared_columns = get_uvu_fused_geometry(meta, order)
+    width = 8 if meta.get("dtype") is torch.float64 else 4
+    term_work = sum(len(spec["terms"]) for spec in meta["generated_specs"])
+    # Wider rows occupy more warp register capacity, limiting the profitable CG fusion size.
+    row_warps = (meta["max_channels"] + meta["warp_size"] - 1) // meta["warp_size"]
+    register_warps = row_warps * (width // 4)
+    term_budget = 2200 if order == 1 and register_warps <= 4 else 1100
+    return (
+        term_work <= term_budget
+        and registers <= 3 * meta["register_budget"] // 2
+        and edge_threads * edges_per_block * shared_columns * width <= meta["shared_budget"]
+    )
 
 
 def make_uvu_dx_dy_dw_source(
@@ -874,10 +944,13 @@ def make_uvu_dx_dy_dw_source(
 ):
     program = PROGRAMS[order]
     specs = meta["generated_specs"]
-    edge_threads = (meta["max_channels"] + 31) // 32 * 32
-    edges_per_block = max(1, 128 // edge_threads)
+    edge_threads, edges_per_block, stage_y, stage_g, registers, shared_columns = get_uvu_fused_geometry(
+        meta, order, full_gradients=need_grad_weight and (needs is None or all(needs)),
+    )
     threads = edge_threads * edges_per_block
-    warps = edge_threads // 32
+    warp_width = min(edge_threads, 32)
+    warps = max(1, edge_threads // 32)
+    channel_tiles = (meta["max_channels"] + edge_threads - 1) // edge_threads
     inputs = INPUTS[: (4, 7, 11)[order - 1]]
     outputs = tuple(
         k
@@ -887,11 +960,31 @@ def make_uvu_dx_dy_dw_source(
     )
     xouts = {k: v for k, v in program["x"].items() if k in outputs}
     youts = {k: v for k, v in program["y"].items() if k in outputs}
+    weight_outputs = tuple(out for out in outputs if out in program["w"])
+    feature_outputs = tuple(out for out in outputs if out not in weight_outputs)
+    clear_in_features = bool(feature_outputs and weight_outputs and meta["weight_mode"] == "shared")
+    element_bytes = 8 if meta.get("dtype") is torch.float64 else 4
+    # A single row per block keeps every weight accumulator private to one thread.
+    reuse_shared_weight = (
+        order == 1 and clear_in_features and edges_per_block == 1
+        and (shared_columns + len(specs)) * threads * element_bytes <= meta["shared_budget"]
+    )
     wouts = {
         k: v for k, v in program["w"].items()
-        if k in outputs and meta["weight_mode"] != "shared"
+        if k in outputs and (meta["weight_mode"] != "shared" or reuse_shared_weight)
     }
-    shared_weight = make_shared_weight_partial(meta, order, outputs)
+    weight_slots = {spec["weight_offset"]: slot for slot, spec in enumerate(specs)}
+    shared_weight = make_shared_weight_partial(meta, order, outputs, clear_in_features)
+    clear_weight_source = ""
+    if clear_in_features:
+        clears = "\n        ".join(f"{out}_out[column] = 0.0f;" for out in weight_outputs)
+        clear_weight_source = f"""if (clear_weights && blockIdx.y == 0) {{
+        const int64_t offset = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+        const int64_t stride = int64_t(gridDim.x) * blockDim.x;
+        for (int64_t column = offset; column < GEN_WEIGHT_NUMEL; column += stride) {{
+            {clears}
+        }}
+    }}"""
     forward = program["forward"] if "gg" in outputs else ()
     needed_z = {z for pairs in (*xouts.values(), *youts.values()) for _, z in pairs}
     zforms = {k: v for k, v in program["z"].items() if k in needed_z}
@@ -905,150 +998,303 @@ def make_uvu_dx_dy_dw_source(
     yroles = {y for pairs in xouts.values() for y, _ in pairs} | {
         y for pairs in qforms.values() for _, y in pairs
     }
-    xcoords = [
-        (off, dim, c, i)
-        for off, dim, c in sorted(
-            {(s["x_offset"], s["d1"], s["channels"]) for s in specs}
-        )
-        for i in range(dim)
-    ]
-    xids = {coord: i for i, coord in enumerate(xcoords)}
-    ycoords = sorted({s["y_offset"] + j for s in specs for _, j, _, _ in s["terms"]})
-    yids = {coord: i for i, coord in enumerate(ycoords)}
-    lines = []
-    for idx, (off, dim, c, i) in enumerate(xcoords):
-        for role in sorted(xroles):
-            lines.append(
-                f"const float {role}_{idx} = u < {c} ? __ldg({role} + item_x + {off} + u * {dim} + {i}) : 0.0f;"
-            )
-        for out in xouts:
-            lines.append(f"float {out}_{idx} = 0.0f;")
-    for idx, coord in enumerate(ycoords):
-        for role in sorted(yroles):
-            lines.append(
-                f"const float {role}_{idx} = __ldg({role} + item_y + {coord});"
-            )
-        for out in youts:
-            lines.append(f"float {out}_{idx} = 0.0f;")
-
     weight_roles = {w for pairs in zforms.values() for w, _ in pairs} | {
         w for _, w in forward
     }
     grad_roles = {g for pairs in zforms.values() for _, g in pairs} | {
         g for pairs in wouts.values() for _, g in pairs
     }
-    for s in specs:
-        c = s["channels"]
-        wi = f"""{s["weight_offset"]} + {weight_channel_offset(s)}"""
-        lines += [
-            "{",
-            f"    const bool active = edge_active && u < {c};",
-            f"    const int64_t wi = weight_base + {wi};",
-        ]
-        for role in sorted(weight_roles):
-            lines.append(f"    const float {role}v = active ? __ldg({role} + wi) : 0.0f;")
-        for out in wouts:
-            lines.append(f"    float {out}v = 0.0f;")
-        by_k = defaultdict(list)
-        for i, j, k, coef in s["terms"]:
-            by_k[k].append((i, j, coef))
-        for k, terms in sorted(by_k.items()):
-            go_index = f"""item_g + {s["out_offset"]} + u * {s["d3"]} + {k}"""
-            lines.append("    {")
+    grad_sites = {
+        (s["out_offset"], s["d3"], s["channels"], k)
+        for s in specs for _, _, k, _ in s["terms"]
+    }
+    grad_reads = sum(len({k for _, _, k, _ in s["terms"]}) for s in specs)
+    register_words = 2 if meta.get("dtype") is torch.float64 else 1
+    cache_grad = grad_reads > len(grad_sites) and (
+        registers + len(grad_sites) * len(grad_roles) * register_words <= meta["register_budget"]
+    )
+    x_groups = defaultdict(list)
+    for spec in specs:
+        key = spec["x_offset"], spec["d1"], spec["channels"]
+        x_groups[key].append(spec)
+    xcoords = [(*key, i) for key in sorted(x_groups) for i in range(key[1])]
+    xids = {coord: i for i, coord in enumerate(xcoords)}
+    ycoords = sorted({s["y_offset"] + j for s in specs for _, j, _, _ in s["terms"]})
+    yids = {coord: i for i, coord in enumerate(ycoords)}
+    extra_y = len(ycoords) * (len(yroles) + len(youts)) - max(s["d2"] for s in specs) * len(yroles)
+    cache_y = (
+        order == 1 and not (stage_y or cache_grad)
+        and 2 * len(ycoords) <= sum(s["d2"] for s in specs)
+        and registers + extra_y * register_words <= meta["register_budget"]
+    )
+    gids = grouped_g_slots(specs) if forward else {}
+    y_shared = len(youts) * len(ycoords) if stage_y else 0
+    staged_columns = y_shared + (len(gids) if stage_g else 0)
+
+    def y_accumulator(out, role_index, coord):
+        if stage_y:
+            return f"private_state[{role_index*len(ycoords) + coord}][threadIdx.x]"
+        return f"{out}_{coord}"
+
+    def g_accumulator(coord):
+        return f"private_state[{y_shared + coord}][threadIdx.x]" if stage_g else f"gg_{coord}"
+
+    lines = []
+    if staged_columns:
+        lines.extend((
+            "#pragma unroll 1",
+            f"for (int i=0; i<{staged_columns}; ++i) private_state[i][threadIdx.x] = 0.f;",
+        ))
+    if not stage_y:
+        for idx in range(len(ycoords)):
+            for out in youts:
+                lines.append(f"float {out}_{idx} = 0.0f;")
+    if not stage_g:
+        for idx in range(len(gids)):
+            lines.append(f"float gg_{idx} = 0.0f;")
+    if cache_y:
+        for idx, coord in enumerate(ycoords):
+            for role in sorted(yroles):
+                lines.append(f"const float {role}_{idx} = __ldg({role} + item_y + {coord});")
+
+    if cache_grad:
+        for off, dim, channels, k in sorted(grad_sites):
             for role in sorted(grad_roles):
                 lines.append(
-                    f"        const float {role}v = active ? __ldg({role} + {go_index}) : 0.0f;"
+                    f"const float {role}_at{off}_{k} = edge_active && u < {channels} ? "
+                    f"__ldg({role} + item_g + {off} + u * {dim} + {k}) : 0.0f;"
                 )
-            for z, pairs in zforms.items():
-                expression = " + ".join(f"{w}v * {g}v" for w, g in pairs)
-                lines.append(f"        const float {z} = {expression};")
-            if order == 1 and not need_grad_weight and xouts and youts:
-                # With no Q consumer, coefficient*Z feeds both gradients without
-                # holding feature contractions live across output components.
-                for i, j, coef in terms:
-                    xi = xids[(s["x_offset"], s["d1"], c, i)]
-                    yi = yids[s["y_offset"] + j]
-                    lines += r"""        {{
-            const float cz = {coefficient} * z0;
-            gx_{xi} = fmaf(cz, y_{yi}, gx_{xi});
-            gy_{yi} = fmaf(cz, x_{xi}, gy_{yi});
-        }}""".format(
-                        coefficient=float_literal(coef), xi=xi, yi=yi
-                    ).split("\n")
-                lines.append("    }")
-                continue
-            by_i, by_j = defaultdict(list), defaultdict(list)
-            for i, j, coef in terms:
-                by_i[i].append((j, coef))
-                by_j[j].append((i, coef))
-            for i, entries in sorted(by_i.items()):
-                idx = xids[(s["x_offset"], s["d1"], c, i)]
-                lines.append("        {")
-                for role in sorted({y for pairs in xouts.values() for y, _ in pairs}):
-                    expr = " + ".join(
-                        f"""({float_literal(coef)} * {role}_{yids[s["y_offset"] + j]})"""
-                        for j, coef in entries
+    for (off, dim, channels), paths in sorted(x_groups.items()):
+        lines.append(f"if (u < {channels}) {{" if channels <= edge_threads - 32 else "{")
+        for i in range(dim):
+            idx = xids[(off, dim, channels, i)]
+            for role in sorted(xroles):
+                lines.append(
+                    f"const float {role}_{idx} = u < {channels} ? __ldg({role} + item_x + {off} + u * {dim} + {i}) : 0.0f;"
+                )
+            for out in xouts:
+                lines.append(f"float {out}_{idx} = 0.0f;")
+        for s in paths:
+            c = s["channels"]
+            wi = f"""{s["weight_offset"]} + {weight_channel_offset(s)}"""
+            lines += [
+                "{",
+                f"    const bool active = edge_active && u < {c};",
+                f"    const int64_t wi = weight_base + {wi};",
+            ]
+            spec_y = sorted({yids[s["y_offset"] + j] for _, j, _, _ in s["terms"]})
+            for idx in spec_y:
+                if not cache_y:
+                    for role in sorted(yroles):
+                        lines.append(f"    const float {role}_{idx} = __ldg({role} + item_y + {ycoords[idx]});")
+                if stage_y:
+                    for out in youts:
+                        lines.append(f"    float {out}_{idx} = 0.0f;")
+            for role in sorted(weight_roles):
+                lines.append(f"    const float {role}v = active ? __ldg({role} + wi) : 0.0f;")
+            for out in wouts:
+                lines.append(f"    float {out}v = 0.0f;")
+            used_k = sorted({k for _, _, k, _ in s["terms"]})
+            for k in used_k:
+                index = f"item_g + {s['out_offset']} + u * {s['d3']} + {k}"
+                for role in sorted(grad_roles):
+                    value = (
+                        f"{role}_at{s['out_offset']}_{k}" if cache_grad else
+                        f"active ? __ldg({role} + {index}) : 0.0f"
                     )
-                    lines.append(f"            const float a{role}_{i} = {expr};")
-                for out, pairs in xouts.items():
-                    for role, z in pairs:
-                        lines.append(
-                            f"            {out}_{idx} = fmaf(a{role}_{i}, {z}, {out}_{idx});"
-                        )
-                lines.append("        }")
-            for q in qforms:
-                lines.append(f"        float {q} = 0.0f;")
-            for j, entries in sorted(by_j.items()):
-                idx = yids[s["y_offset"] + j]
-                lines.append("        {")
-                for role in sorted(xroles):
-                    expr = " + ".join(
-                        f"""({float_literal(coef)} * {role}_{xids[s["x_offset"], s["d1"], c, i]})"""
-                        for i, coef in entries
-                    )
-                    lines.append(f"            const float a{role} = {expr};")
-                for out, pairs in youts.items():
-                    for role, z in pairs:
-                        lines.append(f"            {out}_{idx} = fmaf(a{role}, {z}, {out}_{idx});")
-                for q, pairs in qforms.items():
-                    for x, y in pairs:
-                        lines.append(f"            {q} = fmaf(a{x}, {y}_{idx}, {q});")
-                lines.append("        }")
-            for out, pairs in wouts.items():
-                for q, g in pairs:
-                    lines.append(f"        {out}v = fmaf({q}, {g}v, {out}v);")
+                    lines.append(f"    const float {role}v{k} = {value};")
+                if forward:
+                    lines.append(f"    float gg_path{k} = 0.0f;")
+            if order == 1 and (xouts or youts or wouts):
+                used_i = sorted({i for i, _, _, _ in s["terms"]})
+                if xouts:
+                    lines += [f"    float dx_path{i} = 0.0f;" for i in used_i]
+                if youts or wouts:
+                    lines += [f"    float dy_path{idx} = 0.0f;" for idx in spec_y]
+                for cls in build_signed_ij_classes(s["terms"], spec_y_offset=0, y_name_base=0):
+                    entries = cls.members[0].terms
+                    expr = " + ".join(f"{float_literal(coef)} * gv{k}" for _, _, k, coef in entries)
+                    lines += ["    {", f"        const float projection = {expr};"]
+                    for term in cls.members:
+                        xi = xids[(s["x_offset"], s["d1"], c, term.i_idx)]
+                        yi = yids[s["y_offset"] + term.j_name]
+                        sign = "" if term.relative_sign == 1 else "-"
+                        if xouts:
+                            lines.append(f"        dx_path{term.i_idx} = fmaf({sign}projection, y_{yi}, dx_path{term.i_idx});")
+                        if youts or wouts:
+                            lines.append(f"        dy_path{yi} = fmaf({sign}projection, x_{xi}, dy_path{yi});")
+                    lines.append("    }")
+                if xouts:
+                    for i in used_i:
+                        xi = xids[(s["x_offset"], s["d1"], c, i)]
+                        lines.append(f"    gx_{xi} = fmaf(wv, dx_path{i}, gx_{xi});")
+                for yi in spec_y:
+                    if youts:
+                        lines.append(f"    gy_{yi} = fmaf(wv, dy_path{yi}, gy_{yi});")
+                    if wouts:
+                        guard = "if (row_iterations > 1) " if reuse_shared_weight else ""
+                        lines.append(f"    {guard}gwv = fmaf(y_{yi}, dy_path{yi}, gwv);")
+            else:
+                for cls in build_signed_ij_classes(s["terms"], spec_y_offset=0, y_name_base=0):
+                    entries = cls.members[0].terms
+                    lines.append("    {")
+                    for role in sorted(grad_roles):
+                        a = " + ".join(f"{float_literal(c)} * {role}v{k}" for _, _, k, c in entries)
+                        lines.append(f"        const float p_{role} = {a};")
+                    for z, pairs in zforms.items():
+                        a = " + ".join(f"{w}v * p_{role}" for w, role in pairs)
+                        lines.append(f"        const float {z} = {a};")
+                    for q in qforms:
+                        lines.append(f"        float {q} = 0.0f;")
+                    for term in cls.members:
+                        xi = xids[(s["x_offset"], s["d1"], c, term.i_idx)]
+                        yi = yids[s["y_offset"] + term.j_name]
+                        sign = "" if term.relative_sign == 1 else "-"
+                        for out, pairs in xouts.items():
+                            for y_role, z in pairs:
+                                lines.append(f"        {out}_{xi} = fmaf({sign}{y_role}_{yi}, {z}, {out}_{xi});")
+                        for out, pairs in youts.items():
+                            for x_role, z in pairs:
+                                lines.append(f"        {out}_{yi} = fmaf({sign}{x_role}_{xi}, {z}, {out}_{yi});")
+                        for q, pairs in qforms.items():
+                            for x_role, y_role in pairs:
+                                lines.append(f"        {q} = fmaf({sign}{x_role}_{xi}, {y_role}_{yi}, {q});")
+                    for out, pairs in wouts.items():
+                        for q, g in pairs:
+                            lines.append(f"        {out}v = fmaf({q}, p_{g}, {out}v);")
+                    if forward:
+                        a = " + ".join(f"{q} * {w}v" for q, w in forward)
+                        lines.append(f"        const float weighted = {a};")
+                        for _, _, k, coefficient in entries:
+                            lines.append(f"        gg_path{k} = fmaf({float_literal(coefficient)}, weighted, gg_path{k});")
+                    lines.append("    }")
             if forward:
-                expr = " + ".join(f"{q} * {w}v" for q, w in forward)
-                assign = "+=" if meta["zero_output"] else "="
-                lines.append(f"        if (active) gg_out[{go_index}] {assign} {expr};")
-            lines.append("    }")
-        for out in wouts:
-            lines.append(f"    if (active) {out}_out[item_w + {wi}] = {out}v;")
+                for k in used_k:
+                    go_offset, go_dim = s["out_offset"], s["d3"]
+                    slot = gids.get((go_offset, go_dim, c, k))
+                    if slot is None:
+                        lines.append(f"    if (active) gg_out[item_g + {go_offset} + u * {go_dim} + {k}] = gg_path{k};")
+                    else:
+                        lines.append(f"    {g_accumulator(slot)} += gg_path{k};")
+            for out in wouts:
+                if reuse_shared_weight:
+                    slot = weight_slots[s["weight_offset"]]
+                    lines.append(f"    if (row_iterations > 1 && active) weight_accum[{slot}][threadIdx.x] += {out}v;")
+                else:
+                    lines.append(f"    if (active) {out}_out[item_w + {wi}] = {out}v;")
+            if stage_y:
+                for yi, out in enumerate(youts):
+                    for idx in spec_y:
+                        temp = y_accumulator(out, yi, idx)
+                        lines.append(f"    {temp} += {out}_{idx};")
+            lines.append("}")
+        for i in range(dim):
+            idx = xids[(off, dim, channels, i)]
+            for out in xouts:
+                lines.append(
+                    f"if (edge_active && u < {channels}) {out}_out[item_x + {off} + u * {dim} + {i}] = {out}_{idx};"
+                )
         lines.append("}")
-    for idx, (off, dim, c, i) in enumerate(xcoords):
-        for out in xouts:
-            lines.append(
-                f"if (edge_active && u < {c}) {out}_out[item_x + {off} + u * {dim} + {i}] = {out}_{idx};"
-            )
-    for yi, out in enumerate(youts):
-        for idx in range(len(ycoords)):
-            lines += f"const float {out}_sum{idx} = warp_reduce_sum({out}_{idx}, 0xffffffff);\nif (lane == 0) dy_sums[{yi}][edge_slot][warp][{idx}] = {out}_sum{idx};".split(
-                "\n"
-            )
-    lines.append("__syncthreads();")
-    for yi, out in enumerate(youts):
-        lines += r"""for (int j=u; j<{edge_components}; j+={threads}) {{
-    float total = 0.0f;
+    for (off, dim, channels, k), idx in gids.items():
+        expr = g_accumulator(idx)
+        lines.append(
+            f"if (edge_active && u < {channels}) gg_out[item_g + {off} + u * {dim} + {k}] = {expr};"
+        )
+    # Distribute edge components among the channel warps when the shared tile fits.
+    edge_components = len(ycoords)
+    parallel_y = (
+        order == 1 and meta["weight_mode"] == "external" and wouts and youts
+        and not stage_y and channel_tiles == 1 and warps > 1 and edge_components > 1
+        and edge_components * threads * element_bytes <= 8192
+    )
+    if warps == 1:
+        for yi, out in enumerate(youts):
+            for idx, coord in enumerate(ycoords):
+                expr = y_accumulator(out, yi, idx)
+                dst = f"{out}_out + item_y + {coord}"
+                store = f"atomicAdd({dst}, total);" if channel_tiles > 1 else f"*({dst}) = total;"
+                lines.extend((
+                    "    {",
+                    f"        const float total = fused_y_sum({expr});",
+                    f"        if (lane == 0 && edge_active) {store}",
+                    "    }",
+                ))
+    elif parallel_y:
+        out = next(iter(youts))
+        for idx in range(edge_components):
+            expr = y_accumulator(out, 0, idx)
+            lines.append(f"dy_values[{idx}][threadIdx.x] = {expr};")
+        coordinate = (
+            f"component + {ycoords[0]}" if ycoords == list(range(ycoords[0], ycoords[0] + edge_components))
+            else "y_coordinates[component]"
+        )
+        lines.extend(f"""__syncthreads();
 #pragma unroll
-    for (int v=0; v<{warps}; ++v) total += dy_sums[{yi}][edge_slot][v][j];
-    if (edge_active) {out}_out[item_y + y_coordinates[j]] = total;
-}}""".format(
-            edge_components=len(ycoords),
-            threads=edge_threads,
-            warps=warps,
-            yi=yi,
-            out=out,
-        ).split("\n")
+for (int base = 0; base < {edge_components}; base += {warps}) {{
+    const int component = base + warp;
+    if (component < {edge_components}) {{
+        float total = 0.f;
+#pragma unroll
+        for (int v = 0; v < {warps}; ++v)
+            total += dy_values[component][edge_slot * {edge_threads} + 32 * v + lane];
+        total = fused_y_sum(total);
+        if (lane == 0 && edge_active) {out}_out[item_y + {coordinate}] = total;
+    }}
+}}""".splitlines())
+    else:
+        if youts:
+            for yi, out in enumerate(youts):
+                for idx in range(len(ycoords)):
+                    expr = y_accumulator(out, yi, idx)
+                    lines.append(
+                        f"const float {out}_sum{idx} = fused_y_sum({expr});"
+                        f"if (lane == 0) dy_sums[{yi}][edge_slot][warp][{idx}] = {out}_sum{idx};"
+                    )
+            lines.append("__syncthreads();")
+            for yi, out in enumerate(youts):
+                dst = f"{out}_out + item_y + y_coordinates[j]"
+                store = f"atomicAdd({dst}, total);" if channel_tiles > 1 else f"*({dst}) = total;"
+                lines += r"""for (int j=local_u; j<{edge_components}; j+={threads}) {{
+        float total = 0.0f;
+    #pragma unroll
+        for (int v=0; v<{warps}; ++v) total += dy_sums[{yi}][edge_slot][v][j];
+        if (edge_active) {store}
+    }}""".format(
+                    edge_components=len(ycoords), threads=edge_threads, warps=warps, yi=yi, store=store
+                ).splitlines()
+    row_index = f"int64_t(blockIdx.x) * (blockDim.x / {edge_threads}) + edge_slot"
+    channel_index = f"blockIdx.y * {edge_threads} + local_u"
+    row_bounds = "const bool edge_active = item < num_items;\n    const int64_t n = min(item, num_items - 1);"
+    weight_base = "shared_weight ? 0 : item_w"
+    specialize_layout = order == 1 or (order == 2 and element_bytes == 4)
+    if specialize_layout:
+        weight_base = "0" if meta["weight_mode"] == "shared" else "item_w"
+        if channel_tiles == 1:
+            channel_index = "local_u"
+        if edges_per_block == 1 and not reuse_shared_weight:
+            row_index = "int64_t(blockIdx.x)"
+            row_bounds = "constexpr bool edge_active = true;\n    const int64_t n = item;"
+    weight_loop_begin, weight_loop_end = "", ""
+    if reuse_shared_weight:
+        row_index = "int64_t(blockIdx.x) * row_iterations + iteration"
+        weight_loop_begin = f"""    __shared__ float weight_accum[{len(specs)}][{threads}];
+    if (row_iterations > 1) {{
+    #pragma unroll 1
+        for (int path = 0; path < {len(specs)}; ++path)
+            weight_accum[path][threadIdx.x] = 0.0f;
+    }}
+    for (int iteration = 0; iteration < row_iterations; ++iteration) {{
+"""
+        if warps > 1 and youts:
+            lines.append("__syncthreads();")
+        stores = []
+        for slot, spec in enumerate(specs):
+            weight_index = f"{spec['weight_offset']} + {weight_channel_offset(spec)}"
+            stores.append(
+                f"        if (u < {spec['channels']}) "
+                f"atomicAdd(gw_out + {weight_index}, weight_accum[{slot}][threadIdx.x]);"
+            )
+        weight_loop_end = "    }\n    if (row_iterations > 1) {\n" + "\n".join(stores) + "\n    }\n"
     phase = ("bwd", "double_bwd", "triple_bwd")[order - 1]
     gradient_outputs = "_".join(f"d{out[1:]}" for out in outputs)
     kernel = f"lunatp_uvu_{phase}_{gradient_outputs}_fp32"
@@ -1076,26 +1322,27 @@ def make_uvu_dx_dy_dw_source(
             )
             if role == "x"
             else (
-                sum(
-                    size
-                    for _, size in {
-                        (s["y_offset"], s["d2"]) for s in meta["generated_specs"]
-                    }
-                )
-                != meta["in2_dim"]
+                channel_tiles > 1 or len(ycoords) != meta["in2_dim"]
             )
             if role == "y"
-            else meta["zero_output"]
+            else sum(c for _, _, c, _ in grad_sites) != meta["out_dim"]
             if role == "g"
             else False
         )
         alloc.append(
             f"""auto {out} = torch::{("zeros_like" if zeros else "empty_like")}({role});"""
         )
+    launch_args = ["shared_weight", "x.size(0)"]
+    clear_argument = "atomic_weight"
+    if reuse_shared_weight:
+        launch_args.append("row_iterations")
+        clear_argument += " && row_iterations == 1"
+    if clear_in_features:
+        launch_args.append(clear_argument)
     args = ", ".join(
         [f"{v}.data_ptr<float>()" for v in inputs]
         + [f"{v}.data_ptr<float>()" for v in outputs]
-        + ["shared_weight", "x.size(0)"]
+        + launch_args
     )
     reduce = shared_weight["launch"]
     wrappers = []
@@ -1154,14 +1401,40 @@ torch::Tensor run_dx(torch::Tensor y, torch::Tensor w, torch::Tensor g, bool sha
     if order == 1 and x_cases is not None:
         funcs += [f"lunatp_uvu_bwd_x_{mode}_fp32" for mode in ("shared", "external")]
     binds = "\n".join(f'm.def("{fn}",&{fn});' for fn in funcs)
-    weight_outputs = tuple(out for out in outputs if out in program["w"])
-    feature_outputs = tuple(out for out in outputs if out not in weight_outputs)
+    launch_rows = "block_rows"
+    iteration_setup = ""
+    if reuse_shared_weight:
+        iteration_setup = """    const int processors = at::cuda::getDeviceProperties(x.get_device())->multiProcessorCount;
+    const int64_t target_rows = int64_t(processors) * 2;
+    const int row_iterations = std::min<int64_t>(32, (x.size(0) + target_rows - 1) / target_rows);
+    if (row_iterations > 1) gw.zero_();
+"""
+        launch_rows = "row_iterations"
+        reduce = "if (row_iterations == 1) {\n" + indent(reduce, "    ") + "}\n"
+    # Keep complete physical warps when shrinking a block for a small batch.
     main_launch = (
-        f"{kernel}<<<static_cast<unsigned int>((x.size(0)+{edges_per_block-1})/{edges_per_block}),{threads},0,stream>>>({args});"
+        f"""int block_threads = {threads};
+    if constexpr ({edge_threads} <= 32 && {threads} > 32) {{
+        const int processors = at::cuda::getDeviceProperties(x.get_device())->multiProcessorCount;
+        const int64_t work_threads = x.size(0) * {edge_threads};
+        while (block_threads > 32 && (work_threads + block_threads - 1) / block_threads < processors)
+            block_threads = std::max(32, block_threads / 64 * 32);
+    }}
+    const int block_rows = block_threads / {edge_threads};
+{iteration_setup}    const dim3 grid(static_cast<unsigned int>((x.size(0) + {launch_rows} - 1) / {launch_rows}), {channel_tiles});
+    {kernel}<<<grid, block_threads, 0, stream>>>({args});"""
         if feature_outputs or meta["weight_mode"] != "shared" else ""
     )
     reduction_source = make_reduction_source(
         meta, columns=weight_reduce_columns if wouts else 32
+    )
+    y_storage = (
+        f"dy_values[{edge_components}][{threads}]" if parallel_y
+        else f"dy_sums[{max(1, len(youts))}][{edges_per_block}][{warps}][{edge_components}]"
+    )
+    feature_storage = (
+        f"    __shared__ float {y_storage};\n"
+        f"    __shared__ float private_state[{max(1, staged_columns)}][{threads}];\n"
     )
     source = r"""
 #include <torch/extension.h>
@@ -1177,18 +1450,25 @@ constexpr int GEN_IN2_DIM = {in2_dim};
 constexpr int GEN_OUT_DIM = {out_dim};
 constexpr int GEN_WEIGHT_NUMEL = {weight_numel};
 {reduction_source}{weight_partial_source}
-__global__ __launch_bounds__({threads}) void {kernel}({ptrs}, bool shared_weight, int64_t num_items) {{
-    const int edge_slot = threadIdx.x / {edge_threads};
-    const int u = threadIdx.x % {edge_threads}, lane = u & 31, warp = u >> 5;
-    const int64_t item = int64_t(blockIdx.x) * {edges_per_block} + edge_slot;
-    const bool edge_active = item < num_items;
-    const int64_t n = min(item, num_items - 1);
-    const int64_t item_x = n * GEN_IN1_DIM, item_y = n * GEN_IN2_DIM, item_g = n * GEN_OUT_DIM, item_w = n * GEN_WEIGHT_NUMEL;
-    const int64_t weight_base = shared_weight ? 0 : item_w;
-    const int y_coordinates[{ycoords_count}] = {{{map}}};
-    __shared__ float dy_sums[{youts_count}][{edges_per_block}][{warps}][{ycoords_count}];
-{lines}
+__device__ __forceinline__ float fused_y_sum(float value) {{
+#pragma unroll
+    for (int delta = {warp_width}/2; delta > 0; delta /= 2) {{
+        value += __shfl_down_sync(0xffffffff, value, delta, {warp_width});
+    }}
+    return value;
 }}
+__global__ __launch_bounds__({threads}) void {kernel}({ptrs}, bool shared_weight, int64_t num_items{row_iteration_arg}{clear_arg}) {{{clear_weight_source}
+    const int edge_slot = threadIdx.x / {edge_threads};
+    const int local_u = threadIdx.x % {edge_threads};
+    const int u = {channel_index};
+    const int lane = local_u % {warp_width}, warp = local_u >> 5;
+{persistent_storage}{weight_loop_begin}    const int64_t item = {row_index};
+    {row_bounds}
+    const int64_t item_x = n * GEN_IN1_DIM, item_y = n * GEN_IN2_DIM, item_g = n * GEN_OUT_DIM, item_w = n * GEN_WEIGHT_NUMEL;
+    const int64_t weight_base = {weight_base};
+    const int y_coordinates[{ycoords_count}] = {{{map}}};
+{feature_storage}{lines}
+{weight_loop_end}}}
 std::vector<torch::Tensor> {run_name}({decls}, bool shared_weight) {{
     c10::cuda::CUDAGuard guard(x.device());
 {alloc}
@@ -1196,7 +1476,7 @@ std::vector<torch::Tensor> {run_name}({decls}, bool shared_weight) {{
         {contractions} return {{{outputs}}};
     }}
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(x.get_device());
-    {main_launch}
+{weight_setup}    {main_launch}
 {reduce}
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {{{outputs}}};
@@ -1219,14 +1499,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
         weight_partial_source=shared_weight["source"],
         threads=threads,
         edge_threads=edge_threads,
-        edges_per_block=edges_per_block,
         kernel=kernel,
         run_name=run_name,
         ptrs=ptrs,
         ycoords_count=len(ycoords),
         map=", ".join(map(str, ycoords)),
-        youts_count=max(1, len(youts)),
-        warps=warps,
+        warp_width=warp_width,
+        feature_storage="" if reuse_shared_weight else feature_storage,
+        persistent_storage=feature_storage if reuse_shared_weight else "",
+        row_iteration_arg=", int row_iterations" if reuse_shared_weight else "",
+        row_index=row_index,
+        channel_index=channel_index,
+        row_bounds=row_bounds,
+        weight_base=weight_base,
+        weight_loop_begin=weight_loop_begin,
+        weight_loop_end=weight_loop_end,
         lines=indent("\n".join(lines), "    "),
         decls=decls,
         alloc=indent("\n".join(alloc), "    "),
@@ -1234,6 +1521,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
         outputs=", ".join(outputs),
         args=args,
         main_launch=main_launch,
+        clear_arg=", bool clear_weights" if clear_in_features else "",
+        clear_weight_source="\n    " + clear_weight_source if clear_weight_source else "",
+        weight_setup=indent(shared_weight["setup"], "    "),
         reduce=indent(reduce, "    "),
         xonly=xonly,
         wrappers=chr(10).join(wrappers),
@@ -1242,12 +1532,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     return cuda_source_for_dtype(source, meta.get("dtype", torch.float32))
 
 
-def make_shared_weight_partial(meta, order, outputs):
+def make_shared_weight_partial(meta, order, outputs, clear_in_features):
     """Contract shared weights directly into block-local edge partials."""
     program = PROGRAMS[order]
     weights = {name: pairs for name, pairs in program["w"].items() if name in outputs}
     if not weights or meta["weight_mode"] != "shared":
-        return {"source": "", "launch": ""}
+        return {"source": "", "setup": "", "launch": ""}
     qforms = {
         name: pairs for name, pairs in program["cg"].items()
         if any(name == q for pairs in weights.values() for q, _ in pairs)
@@ -1306,18 +1596,20 @@ def make_shared_weight_partial(meta, order, outputs):
         for slot, output in enumerate(weights):
             lines.append(f"        float {output}_total = 0.0f;")
             lines.append(f"        for (int row = 0; row < 8; ++row) {output}_total += sums[{slot}][row][lane];")
-            lines.append(f"        {output}_out[int64_t(blockIdx.x) * GEN_WEIGHT_NUMEL + {spec['weight_offset']} + {weight_channel_offset(spec)}] = {output}_total;")
+            index = f"{spec['weight_offset']} + {weight_channel_offset(spec)}"
+            lines.append(f"        if (accumulate) atomicAdd({output}_out + {index}, {output}_total);")
+            lines.append(f"        else {output}_out[int64_t(blockIdx.x) * GEN_WEIGHT_NUMEL + {index}] = {output}_total;")
         lines.extend(("    }", "    break;", "}"))
         cases.append("\n".join(lines))
     pointers = ", ".join([f"const float* __restrict__ {role}" for role in inputs]
                          + [f"float* __restrict__ {output}_out" for output in weights])
     source = f'''
-__global__ __launch_bounds__(256) void {name}({pointers}, int64_t num_items) {{
+__global__ __launch_bounds__(256) void {name}({pointers}, int64_t num_items, int64_t rows_per_tile, bool accumulate) {{
     const int lane = threadIdx.x & 31;
     const int worker = threadIdx.x >> 5;
     const int u = blockIdx.z * 32 + lane;
-    const int64_t begin = int64_t(blockIdx.x) * {SHARED_WEIGHT_ROWS};
-    const int64_t end = min(num_items, begin + {SHARED_WEIGHT_ROWS});
+    const int64_t begin = int64_t(blockIdx.x) * rows_per_tile;
+    const int64_t end = min(num_items, begin + rows_per_tile);
     __shared__ float sums[{len(weights)}][8][32];
     switch (blockIdx.y) {{
 {indent(chr(10).join(cases), "        ")}
@@ -1325,24 +1617,39 @@ __global__ __launch_bounds__(256) void {name}({pointers}, int64_t num_items) {{
 }}
 '''
     allocations = "\n".join(
-        f"auto {output}_partial = weight_tiles == 1 ? {output} : torch::empty({{weight_tiles, GEN_WEIGHT_NUMEL}}, w.options());"
+        f"auto {output}_partial = direct_weight ? {output} : torch::empty({{weight_tiles, GEN_WEIGHT_NUMEL}}, w.options());"
         for output in weights
     )
     arguments = ", ".join([f"{role}.data_ptr<float>()" for role in inputs]
                           + [f"{output}_partial.data_ptr<float>()" for output in weights]
-                          + ["x.size(0)"])
+                          + ["x.size(0)", "rows_per_tile", "atomic_weight"])
     partials = [f"{output}_partial.data_ptr<float>()" for output in weights]
     finals = [f"{output}.data_ptr<float>()" for output in weights]
     if len(weights) == 1:
         partials.append("nullptr")
         finals.append("nullptr")
+    clears = " ".join(f"{output}.zero_();" for output in weights)
+    element_bytes = 8 if meta.get("dtype") is torch.float64 else 4
+    # Small reductions update the result directly. Bound larger tile partials.
+    partial_bytes = meta["weight_numel"] * len(weights) * element_bytes
+    max_tiles = max(8, SHARED_WEIGHT_PARTIAL_BYTES // partial_bytes)
+    if max_tiles > 256:
+        max_tiles -= (max_tiles + 255) // 256
+    setup = f'''
+const int64_t initial_tiles = (x.size(0) + {SHARED_WEIGHT_ROWS - 1}) / {SHARED_WEIGHT_ROWS};
+const int64_t rows_per_tile = ((initial_tiles + {max_tiles - 1}) / {max_tiles}) * {SHARED_WEIGHT_ROWS};
+const int64_t weight_tiles = (x.size(0) + rows_per_tile - 1) / rows_per_tile;
+const bool atomic_weight = weight_tiles > 1 && weight_tiles <= 64;
+const bool direct_weight = weight_tiles == 1 || atomic_weight;
+'''
+    if not clear_in_features:
+        setup += f"if (atomic_weight) {{ {clears} }}\n"
     launch = f'''
-const int64_t weight_tiles = (x.size(0) + {SHARED_WEIGHT_ROWS - 1}) / {SHARED_WEIGHT_ROWS};
 {allocations}
 {name}<<<dim3(static_cast<unsigned int>(weight_tiles), {len(meta["generated_specs"])}, {(meta["max_channels"] + 31) // 32}), 256, 0, stream>>>({arguments});
-if (weight_tiles > 1) launch_weight_reduction<{len(weights)}>({", ".join(partials + finals)}, weight_tiles, w.options(), stream);
+if (!direct_weight) launch_weight_reduction<{len(weights)}>({", ".join(partials + finals)}, weight_tiles, w.options(), stream);
 '''
-    return {"source": source, "launch": launch}
+    return {"source": source, "setup": setup, "launch": launch}
 
 
 def make_reduction_source(meta: Mapping[str, object], *, columns: int = 32) -> str:

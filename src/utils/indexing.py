@@ -114,8 +114,8 @@ def name_cuda_kernels(
     return re.sub(tokens, lambda match: names.get(match.group(), match.group()), source, flags=re.S)
 
 
-def make_index_variants_source(source: str, name: str) -> str:
-    """Expose two submodules in one extension, with independently typed bindings."""
+def make_index_variants_source(source: str, name: str, *, compact_only: bool = False) -> str:
+    """Assemble independently typed CUDA bindings for the requested index widths."""
     includes = re.findall(r"^\s*#include[^\n]*", source, flags=re.M)
     body = re.sub(r"^\s*#include[^\n]*", "", source, flags=re.M)
     body, count = re.subn(
@@ -130,6 +130,18 @@ def make_index_variants_source(source: str, name: str) -> str:
         "using Index = int; using EdgeIndex = int32_t; using WeightIndex = uint32_t;\n"
         + name_cuda_kernels(body, name, index_bits=32)
     )
+
+    if compact_only:
+        return (
+            "#include <cstdint>\n#include <algorithm>\n"
+            + "\n".join(dict.fromkeys(includes))
+            + "\nnamespace compact {\n" + fast + "\n}\n"
+            + '''PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    auto fast = m.def_submodule("i32");
+    compact::bind(fast);
+}
+'''
+        )
 
     wide_body = body
     wide_body = re.sub(

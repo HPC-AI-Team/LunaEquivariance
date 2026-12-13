@@ -12,19 +12,19 @@ UVW_GEMM_THREADS = 256
 UVW_GEMM_TILE_ELEMENTS = 16 * 1024
 UVW_GEMM_BLOCKS_PER_SM = 2
 UVW_GEMM_TARGET_BLOCKS_PER_SM = 4
-UVW_TARGET_BLOCKS = 1024
-UVW_SCALAR_TARGET_BLOCKS = 384
+UVW_OUTPUT_BLOCKS_PER_SM = 8
+UVW_SCALAR_BLOCKS_PER_SM = 3
 UVW_FWD_MAX_SPLITS = 16
 UVW_WEIGHT_MAX_SPLITS = 64
-# Maximum per-lane accumulator values for two-row weight lookahead.
-UVW_FWD_ACCUMULATOR_LIMIT = 10
-UVW_FWD_LARGE_BATCH_THRESHOLD = 1024
 UVW_DY_TILE_K = 8
 UVW_DY_MIN_TILE_COLUMNS = 32
 UVW_DY_MAX_TILE_DIM = 128
 UVW_EXTERNAL_TILE_CHANNELS = 32
 UVW_EXTERNAL_BLOCKS_PER_SM = 4
-UVW_STATIC_SHARED_BYTES = 48 * 1024
+
+
+def gemm_channel_tile(channels, limit=64):
+    return min(limit, max(16, 1 << (channels - 1).bit_length()))
 
 
 # Shared [u,v,o] operand loader for scalar-input forward and input backward.

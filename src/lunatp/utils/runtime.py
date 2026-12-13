@@ -3,10 +3,40 @@
 from __future__ import annotations
 
 import threading
+from ctypes import CDLL, byref, c_int
+from functools import lru_cache
 
 import torch
 
 from ...utils.streams import STREAM_SOURCE, get_stream_pool
+
+CUDA_MAX_THREADS_PER_BLOCK = 1
+CUDA_FP32_TO_FP64_THROUGHPUT_RATIO = 87
+
+
+@lru_cache(maxsize=None)
+def get_cuda_device_attribute(device_index, attribute):
+    """Read a CUDA driver property that PyTorch may not expose."""
+    driver = CDLL("libcuda.so.1")
+    device, value = c_int(), c_int()
+    if driver.cuDeviceGet(byref(device), device_index) or driver.cuDeviceGetAttribute(
+        byref(value), attribute, device,
+    ):
+        raise RuntimeError(f"Cannot read CUDA device {device_index} attribute {attribute}")
+    return value.value
+
+
+def get_max_block_threads(device_index, properties):
+    threads = getattr(properties, "max_threads_per_block", None)
+    return threads if threads is not None else get_cuda_device_attribute(
+        device_index, CUDA_MAX_THREADS_PER_BLOCK,
+    )
+
+
+def registers_per_thread(properties, threads, resident_blocks):
+    resident_blocks = min(resident_blocks, properties.max_threads_per_multi_processor // threads)
+    return properties.regs_per_multiprocessor // (threads * max(1, resident_blocks))
+
 
 DERIVATIVE_STREAM_SOURCE = STREAM_SOURCE + r"""
 struct DerivativeFork {

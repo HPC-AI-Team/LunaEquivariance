@@ -1,8 +1,10 @@
 """UVW convolution backward CUDA and native launch."""
 
 from __future__ import annotations
+import math
 import textwrap
 from collections.abc import Mapping
+from types import SimpleNamespace
 import torch
 from ....utils.cg import emit_cg_source
 from .....utils.precision import cuda_source_for_dtype, float_literal
@@ -18,16 +20,28 @@ from ....utils.contractions import (
 )
 from .forward import make_uvw_conv_forward_external_kernel
 from .utils import (
-    get_uvw_conv_node_layout, get_uvw_conv_weight_layout, set_arch,
+    get_uvw_conv_node_layout, get_uvw_conv_weight_layout, get_device_kernels,
     get_uvw_conv_backward_layout, get_uvw_conv_tr_layout, make_tr_plan,
-    MAX_WEIGHT_BLOCKS, MAX_WEIGHT_SPLITS, MIN_WEIGHT_SPLITS, WEIGHT_SPLIT_NODES,
+    WEIGHT_BLOCKS_PER_SM, MAX_WEIGHT_SPLITS, MIN_WEIGHT_SPLITS, WEIGHT_SPLIT_NODES,
     BACKWARD_NEIGHBOR_SPLITS,
 )
 
 
-def make_uvw_conv_node_cutlass_source(meta, kernel_name):
+NODE_CONTRACTION_TILE = 32
+
+
+def shared_contraction_geometry(fp64_mma):
+    if fp64_mma:
+        return "OpClassTensorOp", 16, 3
+    return "OpClassSimt", 8, 2
+
+
+def make_uvw_conv_node_cutlass_source(meta, kernel_name, *, fp64_mma=False):
     """Contract node gradients and weights without packing either operand."""
     offsets, total = get_uvw_conv_node_layout(meta["generated_specs"])
+    tile = NODE_CONTRACTION_TILE
+    operator_class, tile_k, stages = shared_contraction_geometry(fp64_mma)
+    instruction_shape = "8,8,4" if tile_k == 16 else "1,1,1"
     cases = []
     for index, spec in enumerate(meta["generated_specs"]):
         d, channels, k = spec["d3"], spec["path_channels"], spec["out_channels"]
@@ -37,9 +51,9 @@ case {index}: {{
     using Mma=typename Kernel::Mma;
     using Epilogue=typename Kernel::Epilogue;
     auto& storage=shared.s{index};
-    const int64_t first_node=int64_t(blockIdx.y)*64/{d};
-    const int row=int64_t(blockIdx.y)*64%{d},column=blockIdx.x*64;
-    const int rows=min(int64_t(64+{d}), (nodes-first_node)*{d});
+    const int64_t first_node=int64_t(blockIdx.y)*{tile}/{d};
+    const int row=int64_t(blockIdx.y)*{tile}%{d},column=blockIdx.x*{tile};
+    const int rows=min(int64_t({tile}+{d}), (nodes-first_node)*{d});
     if(first_node>=nodes || column>={channels}) return;
     typename Mma::FragmentC acc; acc.clear();
 #pragma unroll
@@ -53,7 +67,7 @@ case {index}: {{
         typename Mma::IteratorB::Params(cutlass::layout::ColumnMajor({k})),
         const_cast<float*>(weight+{spec['weight_offset']}),{{{k},{channels}}},threadIdx.x,{{0,column}});
         Mma mma(storage.main_loop,threadIdx.x,threadIdx.x/32,threadIdx.x%32);
-        mma(({k}+7)/8,acc,a,b,acc);
+        mma(({k}+{tile_k-1})/{tile_k},acc,a,b,acc);
         __syncthreads();
     }}
     typename Epilogue::OutputTileIterator output(
@@ -80,10 +94,10 @@ template<int Components, int Stride> struct {kernel_name}_Layout {{
 }};
 template<int Components> using {kernel_name}_Gemm=cutlass::gemm::device::GemmUniversal<
     float,cutlass::layout::RowMajor,float,cutlass::layout::ColumnMajor,float,cutlass::layout::RowMajor,
-    float,cutlass::arch::OpClassSimt,cutlass::arch::Sm80,
-    cutlass::gemm::GemmShape<64,64,8>,cutlass::gemm::GemmShape<32,32,8>,cutlass::gemm::GemmShape<1,1,1>,
+    float,cutlass::arch::{operator_class},cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<{tile},{tile},{tile_k}>,cutlass::gemm::GemmShape<{tile//2},{tile//2},{tile_k}>,cutlass::gemm::GemmShape<{instruction_shape}>,
     cutlass::epilogue::thread::LinearCombination<float,1,float,float>,
-    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,2,1,1,cutlass::arch::OpMultiplyAdd,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,{stages},1,1,cutlass::arch::OpMultiplyAdd,
     cutlass::ComplexTransform::kNone,cutlass::ComplexTransform::kNone,false,false,false,
     {kernel_name}_Layout<Components,{total}>,{kernel_name}_Layout<Components,{meta['out_dim']}>>;
 template<int Products>
@@ -116,6 +130,22 @@ def grad_x_allocator(meta):
     return "torch::empty" if end == int(meta["in1_dim"]) else "torch::zeros"
 
 
+def source_apply_tile(meta):
+    specs = meta["generated_specs"]
+    channels = max(s["in_channels"] for s in specs)
+    input_irreps = {(s["x_offset"], s["d1"]) for s in specs}
+    total = sum(d for _, d in input_irreps)
+    largest_irrep = max(d for _, d in input_irreps)
+    components = largest_irrep if total > 32 else total
+    threads = 64 if channels <= 64 else 128
+    element_bytes = 8 if meta.get("dtype") == torch.float64 else 4
+    for block_threads in (256, 128, 64):
+        if components * block_threads * element_bytes <= meta["shared_limit"] // 6:
+            channel_tile = 16 if block_threads <= 128 and largest_irrep > 8 else 32
+            return block_threads, channel_tile
+    return threads, threads
+
+
 def emit_dx_lines(
     meta,
     z_offsets,
@@ -126,6 +156,8 @@ def emit_dx_lines(
     paired=False,
     wide_z=False,
     products=None,
+    neighbor_parts=1,
+    channel_tile=32,
 ):
     """Emit source-CSR contraction; large accumulator sets own separate regions.
 
@@ -151,9 +183,10 @@ def emit_dx_lines(
         for index, (offset, _, dim, component) in enumerate(slots)
     }
     groups = {}
+    accumulator_limit = 12 if meta.get("dtype") == torch.float64 else 32
     for index, spec in enumerate(specs):
-        # Limit the compile-time accumulator count.
-        key = int(spec["x_offset"]) if len(slots) > 32 else 0
+        # Limit the live accumulator count while contracting each neighbor.
+        key = int(spec["x_offset"]) if len(slots) > accumulator_limit else 0
         groups.setdefault(key, []).append((index, spec))
     arrays = ("edge0", "z0", "edge1", "z1") if paired else ("edge_attr", "z")
     if products is not None:
@@ -169,6 +202,10 @@ def emit_dx_lines(
             )
         )
     targets = tuple(products) if products is not None else ("grad_x",)
+    parts, tile = neighbor_parts, channel_tile
+    split_neighbors = parts > 1
+    channel_expr = f"blockIdx.y * {tile} + threadIdx.x % {tile}" if split_neighbors else f"blockIdx.y * {threads} + threadIdx.x"
+    valid = "s >= num_nodes" if split_neighbors else f"s >= num_nodes || u >= {channel_bound}"
     parameters = [
         f"""    const float* __restrict__ {("ptr_" if products is not None else "")}{name},"""
         for name in arrays
@@ -182,8 +219,8 @@ def emit_dx_lines(
 {output_parameters}
     int64_t num_nodes) {{
     const int s = blockIdx.x;
-    const int u = blockIdx.y * {threads} + threadIdx.x;
-    if (s >= num_nodes || u >= {channel_bound})
+    const int u = {channel_expr};
+    if ({valid})
         return;""".format(
             threads=threads,
             kernel_name=kernel_name,
@@ -191,9 +228,14 @@ def emit_dx_lines(
             output_parameters="\n".join(
                 [f"    float* __restrict__ {target}," for target in targets]
             ),
-            channel_bound=channel_bound,
+            channel_expr=channel_expr,
+            valid=valid,
         )
     ]
+    if split_neighbors:
+        slots_per_group = max(sum(slot[0] == key for slot in slots) for key in groups) if len(groups) > 1 else len(slots)
+        lines.append(f"    __shared__ float partial[{slots_per_group * len(targets)}][{threads}];")
+        lines.append(f"    const int shard = threadIdx.x / {tile};")
     for group, group_specs in enumerate(groups.values()):
         offsets = {int(spec["x_offset"]) for _, spec in group_specs}
         owned = [
@@ -207,8 +249,12 @@ def emit_dx_lines(
             else:
                 lines += [f"    float acc_{target}{slot} = 0.0f;" for target in targets]
         lines += [r"""    const Index e_begin = __ldg(src_rowptr + s);
-    const Index e_end = __ldg(src_rowptr + s + 1);
-    for (Index pos = e_begin; pos < e_end; ++pos) {
+    const Index e_end = __ldg(src_rowptr + s + 1);"""]
+        lines.append(
+            f"    for (int64_t pos = int64_t(e_begin) + shard; pos < e_end; pos += {parts}) {{"
+            if split_neighbors else "    for (Index pos = e_begin; pos < e_end; ++pos) {"
+        )
+        lines += [r"""
         const Index e = __ldg(edge_by_src + pos);
         const int t = __ldg(dst + e);"""]
         if products is not None:
@@ -295,6 +341,16 @@ def emit_dx_lines(
                 lines.append("        }")
             lines.append("        }")
         lines.append("    }")
+        if split_neighbors:
+            accumulators = [
+                f"acc_x{slot}" if products is None else f"acc_{target}{slot}"
+                for slot, _ in owned for target in targets
+            ]
+            lines += [f"    partial[{i}][threadIdx.x] = {name};" for i, name in enumerate(accumulators)]
+            lines += ["    __syncthreads();", "    if (shard != 0) return;"]
+            for i, name in enumerate(accumulators):
+                values = " + ".join(f"partial[{i}][threadIdx.x + {warp * tile}]" for warp in range(1, parts))
+                lines.append(f"    {name} += {values};")
         for slot, (offset, channels, dim, component) in owned:
             if products is None:
                 lines.append(
@@ -311,7 +367,9 @@ def emit_dx_lines(
     return lines, (f", {len(groups)}" if len(groups) > 1 else "")
 
 
-def make_uvw_conv_backward_dx_shared_source(meta: Mapping[str, object]) -> str:
+def make_uvw_conv_backward_dx_shared_source(
+    meta: Mapping[str, object], *, fp64_mma=False,
+) -> str:
     specs = list(meta["generated_specs"])
     in1_dim = int(meta["in1_dim"])
     z_offsets, total_z = get_uvw_conv_node_layout(specs)
@@ -359,8 +417,8 @@ constexpr {z_type} GEN_TOTAL_Z = {total_z};
 {path_constant}constexpr {channel_type} GEN_MAX_CHANNELS = {max_channels};
 constexpr int GEN_MAX_D3 = {max_d3};
 constexpr int GEN_X_TILE = {x_tile};
-constexpr int GEN_Z_TILE_M = {node_tile_m};
-constexpr int GEN_Z_TILE_N = 64;
+constexpr int GEN_Z_TILE_M = {node_tile};
+constexpr int GEN_Z_TILE_N = {node_tile};
 
 
 {node_contraction_source}
@@ -406,9 +464,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
             max_channels=max_channels,
             max_d3=max_d3,
             x_tile=x_tile,
-            node_tile_m=64,
+            node_tile=NODE_CONTRACTION_TILE,
             node_contraction_source=make_uvw_conv_node_cutlass_source(
-                meta, "lunatp_uvwconv_bwd_x_zgemm_fp32"
+                meta, "lunatp_uvwconv_bwd_x_zgemm_fp32", fp64_mma=fp64_mma
             ),
             x_lines=chr(10).join(x_lines),
             grad_x_alloc=grad_x_alloc,
@@ -420,7 +478,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
 
 
 def make_uvw_conv_backward_dxdy_shared_source(
-    meta: Mapping[str, object]
+    meta: Mapping[str, object], *, fp64_mma=False,
 ) -> str:
     specs = list(meta["generated_specs"])
     in1_dim = int(meta["in1_dim"])
@@ -443,8 +501,11 @@ def make_uvw_conv_backward_dxdy_shared_source(
     )
     max_d2 = max(int(s["d2"]) for s in specs)
     max_d3 = max(int(s["d3"]) for s in specs)
-    x_threads = 64 if max_in_channels <= 64 else 128
-    y_threads = 64 if max_in_channels <= 64 else 128
+    x_threads, x_channels = source_apply_tile(meta)
+    element_bytes = 8 if meta.get("dtype") == torch.float64 else 4
+    # Fit each edge's warp reduction within the CTA shared-memory budget.
+    warp_budget = max(1, meta["shared_limit"] // (4 * in2_dim * element_bytes))
+    channel_warps = max(1, max_in_channels // 32) if element_bytes == 4 else 1
     channel_type = "int64_t" if max_in_channels > (1 << 31) - x_threads else "int"
 
     grad_x_alloc = grad_x_allocator(meta)
@@ -456,6 +517,8 @@ def make_uvw_conv_backward_dxdy_shared_source(
         "GEN_X_THREADS",
         "GEN_MAX_IN_CHANNELS",
         wide_z=wide_z,
+        neighbor_parts=x_threads // x_channels,
+        channel_tile=x_channels,
     )
     x_pair_lines, _ = emit_dx_lines(
         meta,
@@ -465,6 +528,8 @@ def make_uvw_conv_backward_dxdy_shared_source(
         "GEN_MAX_IN_CHANNELS",
         paired=True,
         wide_z=wide_z,
+        neighbor_parts=x_threads // x_channels,
+        channel_tile=x_channels,
     )
 
     edge_kernels = []
@@ -477,6 +542,18 @@ def make_uvw_conv_backward_dxdy_shared_source(
         # Paired contractions keep two sets of feature and node values live.
         # Their smaller budget preserves occupancy without splitting compact singles.
         edge_component_budget = 32 if paired else 48
+        # Partitioned CG programs already provide parallel work across groups.
+        row_warps = min(4, warp_budget, channel_warps) if edge_in2_dim <= edge_component_budget else 1
+        tile_warps = max_in_channels // 32
+        # Use shared reduction when a CTA can cover the full paired FP64 channel tile.
+        if (
+            paired and element_bytes == 8 and edge_in2_dim > edge_component_budget
+            and tile_warps * 32 == max_in_channels and tile_warps <= min(2, warp_budget)
+        ):
+            row_warps = tile_warps
+        y_threads = 32 * row_warps
+        y_edges = 4 if row_warps == 1 else 1
+        block_threads = y_threads * y_edges
         edge_groups = {}
         for edge_index, edge_spec in enumerate(edge_specs):
             edge_key = (
@@ -492,7 +569,7 @@ def make_uvw_conv_backward_dxdy_shared_source(
         }
         edge_arrays = ("x0", "z0", "x1", "z1") if paired else ("x", "z")
         edge_lines = [
-            "__global__ __launch_bounds__(GEN_Y_THREADS, 4)",
+            f"__global__ __launch_bounds__({block_threads}, 4)",
             f"void {edge_kernel_name}(",
             *[
                 f"    const float* __restrict__ {edge_name},"
@@ -502,9 +579,15 @@ def make_uvw_conv_backward_dxdy_shared_source(
             "const int32_t* __restrict__ dst,",
             "    float* __restrict__ grad_edge,",
             "int64_t num_edges) {",
-            "    __shared__ float smem[GEN_Y_WARPS * GEN_IN2_DIM];",
-            "    const Index e = blockIdx.x;",
-            "    const int u = threadIdx.x;",
+            f"    constexpr int GEN_Y_ROW_THREADS = {y_threads};",
+            f"    constexpr int GEN_Y_EDGES = {y_edges};",
+            "    constexpr int GEN_Y_WARPS = GEN_Y_ROW_THREADS / 32;",
+            *(
+                ["    __shared__ float smem[GEN_Y_WARPS * GEN_IN2_DIM];"]
+                if y_threads > 32 else []
+            ),
+            "    const Index e = Index(blockIdx.x) * GEN_Y_EDGES + threadIdx.x / GEN_Y_ROW_THREADS;",
+            "    const int u = threadIdx.x % GEN_Y_ROW_THREADS;",
             "    if (e >= num_edges) return;",
             "    const int s = __ldg(src + e);",
             "    const int t = __ldg(dst + e);",
@@ -551,7 +634,7 @@ def make_uvw_conv_backward_dxdy_shared_source(
                     "int64_t" if edge_in_channels > (1 << 31) - y_threads else "int"
                 )
                 edge_lines.append(
-                    f"    for ({edge_channel_type} u = threadIdx.x; u < {edge_in_channels}; u += GEN_Y_THREADS) {{"
+                    f"    for ({edge_channel_type} u = threadIdx.x % GEN_Y_ROW_THREADS; u < {edge_in_channels}; u += GEN_Y_ROW_THREADS) {{"
                     if edge_in_channels > y_threads
                     else f"    if (u < {edge_in_channels}) {{"
                 )
@@ -596,28 +679,30 @@ def make_uvw_conv_backward_dxdy_shared_source(
                 edge_lines += r"""    float sum{j} = acc_y{j};
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-    sum{j} += __shfl_down_sync(0xffffffff, sum{j}, offset);
-    if ((threadIdx.x & 31) == 0)
-    smem[(threadIdx.x >> 5) * GEN_IN2_DIM + {j}] = sum{j};""".format(j=edge_j).split("\n")
-            edge_lines += "    __syncthreads();\n    if (threadIdx.x < 32) {".split(
-                "\n"
-            )
-            for edge_j in edge_components:
-                edge_lines += r"""        float block_sum{j} = (threadIdx.x < GEN_Y_WARPS) ? smem[threadIdx.x * GEN_IN2_DIM + {j}] : 0.0f;
+        sum{j} += __shfl_down_sync(0xffffffff, sum{j}, offset);""".format(j=edge_j).split("\n")
+                destination = (
+                    f"smem[(threadIdx.x >> 5) * GEN_IN2_DIM + {edge_j}]"
+                    if y_threads > 32 else f"grad_edge[e * GEN_IN2_DIM + {edge_j}]"
+                )
+                edge_lines.append(f"    if (threadIdx.x % 32 == 0) {destination} = sum{edge_j};")
+            if y_threads > 32:
+                edge_lines += ["    __syncthreads();", "    if (threadIdx.x < 32) {"]
+                for edge_j in edge_components:
+                    edge_lines += r"""        float sum{j} = threadIdx.x < GEN_Y_WARPS ?
+            smem[threadIdx.x * GEN_IN2_DIM + {j}] : 0.0f;
 #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1)
-        block_sum{j} += __shfl_down_sync(0xffffffff, block_sum{j}, offset);
-        if (threadIdx.x == 0)
-        grad_edge[e * GEN_IN2_DIM + {j}] = block_sum{j};""".format(j=edge_j).split("\n")
-            edge_lines.append("    }")
+            sum{j} += __shfl_down_sync(0xffffffff, sum{j}, offset);
+        if (threadIdx.x == 0) grad_edge[e * GEN_IN2_DIM + {j}] = sum{j};""".format(j=edge_j).split("\n")
+                edge_lines.append("    }")
             if len(edge_groups) > 1:
                 edge_lines += ["    return;", "}"]
         edge_lines.append("}")
-        edge_grid = "static_cast<unsigned int>(num_edges)"
+        edge_grid = f"static_cast<unsigned int>((num_edges + {y_edges - 1}) / {y_edges})"
         if len(edge_groups) > 1:
             edge_grid = f"dim3({edge_grid}, {len(edge_groups)})"
-        edge_kernels.append((edge_lines, edge_grid))
-    (y_kernel_lines, y_grid), (y_pair_kernel_lines, y_pair_grid) = edge_kernels
+        edge_kernels.append((edge_lines, edge_grid, block_threads))
+    (y_kernel_lines, y_grid, y_block_threads), (y_pair_kernel_lines, y_pair_grid, y_pair_block_threads) = edge_kernels
 
     return cuda_source_for_dtype(
         r"""
@@ -632,16 +717,15 @@ def make_uvw_conv_backward_dxdy_shared_source(
 namespace {{
 constexpr int GEN_NUM_SPECS = {specs_count};
 constexpr int GEN_X_THREADS = {x_threads};
-constexpr int GEN_Y_THREADS = {y_threads};
-constexpr int GEN_Y_WARPS = (GEN_Y_THREADS + 31) / 32;
+constexpr int GEN_X_CHANNELS = {x_channels};
 constexpr int GEN_IN1_DIM = {in1_dim};
 constexpr int GEN_IN2_DIM = {in2_dim};
 constexpr int GEN_MAX_D2 = {max_d2};
 constexpr {z_type} GEN_TOTAL_Z = {total_z};
 {path_constant}constexpr {channel_type} GEN_MAX_IN_CHANNELS = {max_in_channels};
 constexpr int GEN_MAX_D3 = {max_d3};
-constexpr int GEN_Z_TILE_M = {node_tile_m};
-constexpr int GEN_Z_TILE_N = 64;
+constexpr int GEN_Z_TILE_M = {node_tile};
+constexpr int GEN_Z_TILE_N = {node_tile};
 
 
 {node_contraction_source}
@@ -710,7 +794,7 @@ torch::Tensor lunatp_uvwconv_bwd_xy_source_x_from_z_fp32(
     auto grad_x = {grad_x_alloc}({{num_nodes, GEN_IN1_DIM}}, edge_attr.options());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (num_nodes > 0) lunatp_uvwconv_bwd_xy_source_x_apply_fp32<<<dim3(static_cast<unsigned int>(num_nodes),
-                                                        static_cast<unsigned int>((GEN_MAX_IN_CHANNELS + GEN_X_THREADS - 1) / GEN_X_THREADS){x_group_grid}), GEN_X_THREADS, 0, stream>>>(
+                                                        static_cast<unsigned int>((GEN_MAX_IN_CHANNELS + GEN_X_CHANNELS - 1) / GEN_X_CHANNELS){x_group_grid}), GEN_X_THREADS, 0, stream>>>(
             edge_attr.data_ptr<float>(), z.data_ptr<float>(), dst.data_ptr<int32_t>(),
             src_rowptr.data_ptr<EdgeIndex>(), edge_by_src.data_ptr<EdgeIndex>(), grad_x.data_ptr<float>(), num_nodes);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -726,7 +810,7 @@ torch::Tensor lunatp_uvwconv_bwd_xy_source_y_from_z_fp32(
     const int64_t num_edges = src.size(0);
     auto grad_edge = torch::empty({{num_edges, GEN_IN2_DIM}}, x.options());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    if (num_edges > 0) lunatp_uvwconv_bwd_xy_source_y_apply_fp32<<<{y_grid}, GEN_Y_THREADS, 0, stream>>>(
+    if (num_edges > 0) lunatp_uvwconv_bwd_xy_source_y_apply_fp32<<<{y_grid}, {y_block_threads}, 0, stream>>>(
             x.data_ptr<float>(), z.data_ptr<float>(), src.data_ptr<int32_t>(), dst.data_ptr<int32_t>(),
             grad_edge.data_ptr<float>(), num_edges);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -751,11 +835,11 @@ std::vector<torch::Tensor> lunatp_uvwconv_bwd_xy_source_pair_from_z_fp32(
     auto grad_edge = torch::empty({{num_edges, GEN_IN2_DIM}}, x0.options());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     if (num_nodes > 0) lunatp_uvwconv_bwd_xy_source_x_pair_apply_fp32<<<dim3(static_cast<unsigned int>(num_nodes),
-                                                              static_cast<unsigned int>((GEN_MAX_IN_CHANNELS + GEN_X_THREADS - 1) / GEN_X_THREADS){x_group_grid}), GEN_X_THREADS, 0, stream>>>(
+                                                              static_cast<unsigned int>((GEN_MAX_IN_CHANNELS + GEN_X_CHANNELS - 1) / GEN_X_CHANNELS){x_group_grid}), GEN_X_THREADS, 0, stream>>>(
             edge0.data_ptr<float>(), z0.data_ptr<float>(), edge1.data_ptr<float>(), z1.data_ptr<float>(),
             dst.data_ptr<int32_t>(), src_rowptr.data_ptr<EdgeIndex>(), edge_by_src.data_ptr<EdgeIndex>(),
             grad_x.data_ptr<float>(), num_nodes);
-    if (num_edges > 0) lunatp_uvwconv_bwd_xy_source_y_pair_apply_fp32<<<{y_pair_grid}, GEN_Y_THREADS, 0, stream>>>(
+    if (num_edges > 0) lunatp_uvwconv_bwd_xy_source_y_pair_apply_fp32<<<{y_pair_grid}, {y_pair_block_threads}, 0, stream>>>(
             x0.data_ptr<float>(), z0.data_ptr<float>(), x1.data_ptr<float>(), z1.data_ptr<float>(),
             src.data_ptr<int32_t>(), dst.data_ptr<int32_t>(), grad_edge.data_ptr<float>(), num_edges);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -785,10 +869,10 @@ std::vector<torch::Tensor> lunatp_uvwconv_bwd_dxdy_shared_launch_fp32(
                    GEN_NUM_SPECS), 128, 0, stream>>>(
                 weight.data_ptr<float>(), grad_out.data_ptr<float>(), nullptr, nullptr, z.data_ptr<float>(), num_nodes);
     if (num_nodes > 0) lunatp_uvwconv_bwd_xy_source_x_apply_fp32<<<dim3(static_cast<unsigned int>(num_nodes),
-                                                        static_cast<unsigned int>((GEN_MAX_IN_CHANNELS + GEN_X_THREADS - 1) / GEN_X_THREADS){x_group_grid}), GEN_X_THREADS, 0, stream>>>(
+                                                        static_cast<unsigned int>((GEN_MAX_IN_CHANNELS + GEN_X_CHANNELS - 1) / GEN_X_CHANNELS){x_group_grid}), GEN_X_THREADS, 0, stream>>>(
             edge_attr.data_ptr<float>(), z.data_ptr<float>(), dst.data_ptr<int32_t>(),
             src_rowptr.data_ptr<EdgeIndex>(), edge_by_src.data_ptr<EdgeIndex>(), grad_x.data_ptr<float>(), num_nodes);
-    if (num_edges > 0) lunatp_uvwconv_bwd_xy_source_y_apply_fp32<<<{y_grid}, GEN_Y_THREADS, 0, stream>>>(
+    if (num_edges > 0) lunatp_uvwconv_bwd_xy_source_y_apply_fp32<<<{y_grid}, {y_block_threads}, 0, stream>>>(
             x.data_ptr<float>(), z.data_ptr<float>(), src.data_ptr<int32_t>(), dst.data_ptr<int32_t>(),
             grad_edge.data_ptr<float>(), num_edges);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -806,7 +890,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
 """.format(
             specs_count=len(specs),
             x_threads=x_threads,
-            y_threads=y_threads,
+            x_channels=x_channels,
+            y_block_threads=y_block_threads,
+            y_pair_block_threads=y_pair_block_threads,
             in1_dim=in1_dim,
             in2_dim=in2_dim,
             max_d2=max_d2,
@@ -816,9 +902,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
             channel_type=channel_type,
             max_in_channels=max_in_channels,
             max_d3=max_d3,
-            node_tile_m=64,
+            node_tile=NODE_CONTRACTION_TILE,
             node_contraction_source=make_uvw_conv_node_cutlass_source(
-                meta, "lunatp_uvwconv_bwd_xy_source_zgemm_fp32"
+                meta, "lunatp_uvwconv_bwd_xy_source_zgemm_fp32", fp64_mma=fp64_mma
             ),
             x_lines=chr(10).join(x_lines),
             x_pair_lines=chr(10).join(x_pair_lines),
@@ -842,6 +928,8 @@ def make_uvw_conv_backward_dw_preprocess_shared_source(
     in2_dim = int(meta["in2_dim"])
     groups, group_rows, spec_to_group = get_uvw_conv_weight_layout(specs)
     threads = 128 if max(int(s["path_channels"]) for s in specs) <= 128 else 256
+    element_bytes = 8 if meta.get("dtype") == torch.float64 else 4
+    shared_budget = meta["shared_limit"] // (3 if element_bytes == 8 else 4)
 
     params = []
     allocs = []
@@ -852,90 +940,78 @@ def make_uvw_conv_backward_dw_preprocess_shared_source(
             f"q_groups.push_back(torch::empty({{{group_rows[group_id]}, num_nodes * int64_t({d3})}}, q_options));"
         )
         ptrs.append(f"        q_groups[{group_id}].data_ptr<float>(),")
-    cases = []
-    pair_cases = []
-    for spec_idx, spec in enumerate(specs):
-        group_id, row_offset = spec_to_group[spec_idx]
-        x_offset = int(spec["x_offset"])
-        y_offset = int(spec["y_offset"])
-        in_channels = int(spec["path_channels"])
-        channel_type = (
-            "int64_t" if row_offset + in_channels > (1 << 31) - threads else "int"
-        )
-        edge_channels, d2 = int(spec["edge_channels"]), int(spec["d2"])
-        input_channel = f"(u / {edge_channels})" if edge_channels != 1 else "u"
-        edge_offset = f"(u % {edge_channels}) * {d2} + " if edge_channels != 1 else ""
-        d1 = int(spec["d1"])
-        d3 = int(spec["d3"])
-        terms = list(spec["terms"])
-        unique_i = sorted({int(t[0]) for t in terms})
-        unique_j = sorted({int(t[1]) for t in terms})
-        lines = [f"case {spec_idx}: {{"]
-        lines.append(
-            f"    for ({channel_type} u = threadIdx.x; u < {in_channels}; u += blockDim.x) {{"
-        )
-        for k in range(d3):
-            lines.append(f"        float acc{k} = 0.0f;")
-        lines.extend(r"""        for (Index p = e_begin; p < e_end; ++p) {{
-            const Index e = __ldg(edge_by_dst + p);
-            const int s = __ldg(src + p);""".format().split("\n"))
-        for i in unique_i:
-            lines.append(
-                f"        const float xv{i} = __ldg(x + Index(s) * {in1_dim} + {x_offset} + {input_channel} * {d1} + {i});"
-            )
-        for j in unique_j:
-            lines.append(
-                f"        const float yv{j} = __ldg(edge_attr + e * {in2_dim} + {edge_offset}{y_offset + j});"
-            )
-        for i_idx, j_idx, k_idx, coeff in terms:
-            lines.append(
-                f"""        acc{int(k_idx)} = fmaf({float_literal(float(coeff), meta.get("dtype"))}, xv{int(i_idx)} * yv{int(j_idx)}, acc{int(k_idx)});"""
-            )
-        lines.append("    }")
-        for k in range(d3):
-            lines.append(
-                f"    q_group{group_id}[({row_offset} + u) * (num_nodes * int64_t({d3})) + Index(node) * {d3} + {k}] = acc{k};"
-            )
-        lines.append("}")
-        lines.append("break;")
-        lines.append("}")
-        cases.append("\n".join(lines))
+    shared_elements = 0
 
-        pair_lines = [f"case {spec_idx}: {{"]
-        pair_lines.append(
-            f"    for ({channel_type} u = threadIdx.x; u < {in_channels}; u += blockDim.x) {{"
-        )
-        for k in range(d3):
-            pair_lines.append(f"        float acc{k} = 0.0f;")
-        pair_lines.extend(r"""        for (Index p = e_begin; p < e_end; ++p) {{
-            const Index e = __ldg(edge_by_dst + p);
-            const int s = __ldg(src + p);""".format().split("\n"))
-        for i in unique_i:
-            pair_lines.extend(
-                f"            const float x0v{i} = __ldg(x0 + Index(s) * {in1_dim} + {x_offset} + {input_channel} * {d1} + {i});\n            const float x1v{i} = __ldg(x1 + Index(s) * {in1_dim} + {x_offset} + {input_channel} * {d1} + {i});".split(
-                    "\n"
+    def emit_cases(features):
+        nonlocal shared_elements
+        cases = []
+        for spec_idx, spec in enumerate(specs):
+            group_id, row_offset = spec_to_group[spec_idx]
+            paths, d1, d2, d3 = (spec[k] for k in ("path_channels", "d1", "d2", "d3"))
+            edge_channels = spec["edge_channels"]
+            input_channel = f"(u / {edge_channels})" if edge_channels != 1 else "u"
+            edge_offset = f"(u % {edge_channels}) * {d2} + " if edge_channels != 1 else ""
+            channel_type = "int64_t" if row_offset + paths > (1 << 31) - threads else "int"
+            workers = threads
+            # Use spare path lanes to work on independent neighbors.
+            if threads * d3 * element_bytes <= shared_budget:
+                workers = min(threads, max(threads // 8, 1 << (paths - 1).bit_length()))
+            shards = threads // workers
+            if shards > 1:
+                shared_elements = max(shared_elements, threads * d3)
+            u = f"threadIdx.x % {workers}" if shards > 1 else "threadIdx.x"
+            lines = [
+                f"case {spec_idx}: {{",
+                f"    for ({channel_type} u={u};u<{paths};u+={workers}) {{",
+                *(f"        float acc{k}=0.f;" for k in range(d3)),
+            ]
+            if shards > 1:
+                lines += [
+                    f"        const int shard=threadIdx.x/{workers};",
+                    f"        for (int64_t p=int64_t(e_begin)+shard;p<e_end;p+={shards}) {{",
+                ]
+            else:
+                lines.append("        for (Index p=e_begin;p<e_end;++p) {")
+            lines += [
+                "            const Index e=__ldg(edge_by_dst+p);",
+                "            const int s=__ldg(src+p);",
+            ]
+            for i, (x, y) in enumerate(features):
+                lines.extend(
+                    f"            const float x{i}v{j}=__ldg({x}+Index(s)*{in1_dim}+{spec['x_offset']}+{input_channel}*{d1}+{j});"
+                    for j in sorted({t[0] for t in spec["terms"]})
                 )
-            )
-        for j in unique_j:
-            pair_lines.extend(
-                f"            const float y0v{j} = __ldg(edge0 + e * {in2_dim} + {edge_offset}{y_offset + j});\n            const float y1v{j} = __ldg(edge1 + e * {in2_dim} + {edge_offset}{y_offset + j});".split(
-                    "\n"
+                lines.extend(
+                    f"            const float y{i}v{j}=__ldg({y}+e*{in2_dim}+{edge_offset}{spec['y_offset']+j});"
+                    for j in sorted({t[1] for t in spec["terms"]})
                 )
-            )
-        for i_idx, j_idx, k_idx, coeff in terms:
-            pair_lines.append(
-                f"""        acc{int(k_idx)} = fmaf({float_literal(float(coeff), meta.get("dtype"))}, x0v{int(i_idx)} * y0v{int(j_idx)} + x1v{int(i_idx)} * y1v{int(j_idx)}, acc{int(k_idx)});"""
-            )
-        pair_lines.append("    }")
-        for k in range(d3):
-            pair_lines.append(
-                f"    q_group{group_id}[({row_offset} + u) * (num_nodes * int64_t({d3})) + Index(node) * {d3} + {k}] = acc{k};"
-            )
-        pair_lines.append("}")
-        pair_lines.append("break;")
-        pair_lines.append("}")
-        pair_cases.append("\n".join(pair_lines))
+            for i, j, k, coefficient in spec["terms"]:
+                product = " + ".join(f"x{part}v{i}*y{part}v{j}" for part in range(len(features)))
+                lines.append(f"            acc{k}=fmaf({float_literal(coefficient, meta.get('dtype'))},{product},acc{k});")
+            lines.append("        }")
+            out = f"q_group{group_id}[({row_offset}+u)*(num_nodes*int64_t({d3}))+Index(node)*{d3}"
+            if shards > 1:
+                lines += [
+                    *(f"        partial[(shard*{workers}+u)*{d3}+{k}]=acc{k};" for k in range(d3)),
+                    "    }",
+                    "    __syncthreads();",
+                    f"    for(int i=threadIdx.x;i<{paths*d3};i+=blockDim.x) {{",
+                    f"        const int u=i/{d3},k=i%{d3};",
+                    "        float value=0.f;",
+                    "#pragma unroll",
+                    f"        for(int shard=0;shard<{shards};++shard)"
+                    f" value+=partial[shard*{workers*d3}+i];",
+                    f"        {out}+k]=value;",
+                ]
+            else:
+                lines.extend(f"        {out}+{k}]=acc{k};" for k in range(d3))
+            lines += ["    }", "    break;", "}"]
+            cases.append("\n".join(lines))
+        return cases
 
+    cases = emit_cases((("x", "edge_attr"),))
+    pair_cases = emit_cases((("x0", "edge0"), ("x1", "edge1")))
+    scratch = f"    __shared__ float partial[{shared_elements}];" if shared_elements else ""
     return cuda_source_for_dtype(
         r"""
 #include <torch/extension.h>
@@ -966,6 +1042,7 @@ __global__ __launch_bounds__(GEN_THREADS, 4)
     if (node >= num_nodes) return;
     const Index e_begin = __ldg(rowptr + node);
     const Index e_end = __ldg(rowptr + node + 1);
+{scratch}
     switch (spec) {{
 {cases}
         default:
@@ -989,6 +1066,7 @@ __global__ __launch_bounds__(GEN_THREADS, 4)
     if (node >= num_nodes) return;
     const Index e_begin = __ldg(rowptr + node);
     const Index e_end = __ldg(rowptr + node + 1);
+{scratch}
     switch (spec) {{
 {pair_cases}
         default:
@@ -1056,6 +1134,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
 }}
 """.format(
             specs_count=len(specs),
+            scratch=scratch,
             threads=threads,
             groups_count=len(groups),
             params=chr(10).join(params),
@@ -1068,12 +1147,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
     )
 
 
-def make_uvw_conv_weight_cutlass_source(meta):
+def make_uvw_conv_weight_cutlass_source(meta, *, fp64_mma=False):
     """Reduce Q × gradient with one fused CUTLASS mainloop and atomic epilogue."""
     groups, group_rows, _ = get_uvw_conv_weight_layout(meta["generated_specs"])
-    tiles = sum(((rows + 63) // 64) * ((key[1] + 63) // 64)
+    tile_m = 32
+    tile_n = 32 if max(key[1] for key, _ in groups) <= 64 else 64
+    tiles = sum(((rows + tile_m - 1) // tile_m) * ((key[1] + tile_n - 1) // tile_n)
                 for rows, (key, _) in zip(group_rows, groups))
-    split_cap = max(MIN_WEIGHT_SPLITS, min(MAX_WEIGHT_SPLITS, MAX_WEIGHT_BLOCKS // max(1, tiles)))
+    target_blocks = meta["multiprocessors"] * WEIGHT_BLOCKS_PER_SM
+    split_cap = max(MIN_WEIGHT_SPLITS, min(MAX_WEIGHT_SPLITS, target_blocks // max(1, tiles)))
+    operator_class, tile_k, stages = shared_contraction_geometry(fp64_mma)
+    instruction_shape = "8,8,4" if tile_k == 16 else "1, 1, 1"
     declarations = []
     cases = []
     for group, ((offset, channels, d), specs) in enumerate(groups):
@@ -1115,10 +1199,10 @@ template <typename Iterator> struct WeightOutput{group} : Iterator {{
 }};
 using Gemm{group} = cutlass::gemm::device::GemmUniversal<
 float, cutlass::layout::RowMajor, float, cutlass::layout::RowMajor, float, cutlass::layout::RowMajor, float,
-cutlass::arch::OpClassSimt, cutlass::arch::Sm80, cutlass::gemm::GemmShape<64, 64, 8>,
-cutlass::gemm::GemmShape<32, 32, 8>, cutlass::gemm::GemmShape<1, 1, 1>,
+cutlass::arch::{operator_class}, cutlass::arch::Sm80, cutlass::gemm::GemmShape<{tile_m}, {tile_n}, {tile_k}>,
+cutlass::gemm::GemmShape<{tile_m // 2}, {tile_n // 2}, {tile_k}>, cutlass::gemm::GemmShape<{instruction_shape}>,
 cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
-cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2, 1, 1, cutlass::arch::OpMultiplyAdd,
+cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, {stages}, 1, 1, cutlass::arch::OpMultiplyAdd,
 cutlass::ComplexTransform::kNone, cutlass::ComplexTransform::kNone, false, false, false, cutlass::layout::NoPermute,
 cutlass::layout::NoPermute, GradLayout<{d}, {meta['out_dim']}>>;
 ''')
@@ -1131,7 +1215,7 @@ case {group}: {{
     WeightOutput{group}<typename Base::OutputTileIterator>,typename Base::AccumulatorFragmentIterator,typename Base::WarpTileIterator,
     typename Base::SharedLoadIterator,typename Base::OutputOp,typename Base::Padding>;
     auto& storage=shared.s{group};
-    const int row=blockIdx.y*64,column=blockIdx.x*64;
+    const int row=blockIdx.y*{tile_m},column=blockIdx.x*{tile_n};
     if(row>={group_rows[group]} || column>={channels}) return;
     const int64_t total_k=nodes*{d};
     // Partition by complete nodes so the gradient AoS origin stays aligned.
@@ -1141,14 +1225,14 @@ case {group}: {{
     typename Mma::FragmentC accum;accum.clear();
 #pragma unroll
     for(int p=0;p<Products;++p) {{
-        for(int64_t chunk=0;chunk<count;chunk+=(INT_MAX-8)/{d}) {{
-            const int k=min(int64_t((INT_MAX-8)/{d}),count-chunk)*{d};
+        for(int64_t chunk=0;chunk<count;chunk+=(INT_MAX-{tile_k})/{d}) {{
+            const int k=min(int64_t((INT_MAX-{tile_k})/{d}),count-chunk)*{d};
             typename Mma::IteratorA a(typename Mma::IteratorA::Params(cutlass::layout::RowMajor(total_k)),
             const_cast<float*>(inputs.q[p][{group}]+(first+chunk)*{d}),{{{group_rows[group]},k}},threadIdx.x,{{row,0}});
             typename Mma::IteratorB b(typename Mma::IteratorB::Params(cutlass::layout::RowMajor({meta['out_dim']})),
             const_cast<float*>(inputs.g[p]+(first+chunk)*{meta['out_dim']}+{offset}),{{k,{channels}}},threadIdx.x,{{0,column}});
             Mma mma(storage.main_loop,threadIdx.x,threadIdx.x/32,threadIdx.x%32);
-            mma((k+7)/8,accum,a,b,accum);__syncthreads();
+            mma((k+{tile_k-1})/{tile_k},accum,a,b,accum);__syncthreads();
         }}
     }}
     typename Epilogue::OutputTileIterator output(typename Epilogue::OutputTileIterator::Params(cutlass::layout::RowMajor({channels})),out,{{{group_rows[group]},{channels}}},threadIdx.x,{{row,column}});
@@ -1188,7 +1272,7 @@ at::Tensor reduce(Inputs inputs,at::Tensor grad) {{
     if(grad.size(0)==0) return out;
     const int64_t splits=std::min<int64_t>({split_cap},std::max<int64_t>({MIN_WEIGHT_SPLITS},(grad.size(0)+{WEIGHT_SPLIT_NODES-1})/{WEIGHT_SPLIT_NODES}));
     auto stream=at::cuda::getCurrentCUDAStream();
-    lunatp_uvwconv_bwd_weight_shared_fp32<Products><<<dim3({max((key[1]+63)//64 for key,_ in groups)},{max((r+63)//64 for r in group_rows)},splits*{len(groups)}),128,0,stream>>>(inputs,out.data_ptr<float>(),grad.size(0));
+    lunatp_uvwconv_bwd_weight_shared_fp32<Products><<<dim3({max((key[1]+tile_n-1)//tile_n for key,_ in groups)},{max((r+tile_m-1)//tile_m for r in group_rows)},splits*{len(groups)}),128,0,stream>>>(inputs,out.data_ptr<float>(),grad.size(0));
     C10_CUDA_KERNEL_LAUNCH_CHECK();return out;
 }}
 at::Tensor launch(std::vector<at::Tensor> q,at::Tensor g) {{
@@ -1357,7 +1441,7 @@ def select_uvw_conv_t_specs(meta, outputs):
     element_size = 8 if meta.get("dtype", torch.float32) == torch.float64 else 4
     cg_values = path_tile * max(spec["d3"] for spec in specs)
     edge_values = max(spec["edge_channels"] * spec["d2"] for spec in specs)
-    available = 32 * 1024 - (cg_values + edge_values) * element_size
+    available = 2 * meta["shared_limit"] // 3 - (cg_values + edge_values) * element_size
     selected = []
     for spec in specs:
         columns = min(64, max(32, 1 << (spec["out_channels"] - 1).bit_length()))
@@ -1367,7 +1451,7 @@ def select_uvw_conv_t_specs(meta, outputs):
     return tuple(selected)
 
 
-def emit_uvw_conv_t_backward(meta, spec, path_tile, threads, task_begin):
+def emit_uvw_conv_t_backward(meta, spec, path_tile, threads, task_begin, *, barrier):
     """Own one v so each W cell updates one R accumulator without predicates."""
     d1, d2, d3 = (spec[k] for k in ("d1", "d2", "d3"))
     xo, yo, oo, wo = (spec[k] for k in ("x_offset", "y_offset", "out_offset", "weight_offset"))
@@ -1382,7 +1466,7 @@ def emit_uvw_conv_t_backward(meta, spec, path_tile, threads, task_begin):
              f"    const int64_t begin = (local - {task_begin}) / {edges * column_tiles} * {path_tile};",
              f"    const int64_t v = (local - {task_begin}) / {column_tiles} % {edges};",
              f"    const int column_base = (local - {task_begin}) % {column_tiles} * {column_tile};",
-             f"    for (int c = threadIdx.x; c < {column_tile}; c += {threads}) {{",
+             f"    for (int c = worker; c < {column_tile}; c += {threads}) {{",
              "        const int column = column_base + c;"]
     lines += [f"        float t{i} = 0.f;" for i in range(d1)]
     lines.append(f"        if (column < {channels}) {{")
@@ -1394,7 +1478,7 @@ def emit_uvw_conv_t_backward(meta, spec, path_tile, threads, task_begin):
         lines.append(f"            t{i} = fmaf({float_literal(coefficient, meta.get('dtype'))} * y{j}, g{k}, t{i});")
     lines.append("        }")
     lines += [f"        t_values[{i} * {column_tile} + c] = t{i};" for i in range(d1)]
-    lines += ["    }", "    __syncthreads();"]
+    lines += ["    }", f"    {barrier}"]
     lines += [f"    float r{i}_{part} = 0.f;" for i in range(d1) for part in range(column_parts)]
     lines += [f"    for (int row = warp * 4 + lane / 8; row < {path_tile}; row += {warps * 4}) {{",
               f"        const int64_t u = begin + row, p = u * {edges} + v;",
@@ -1424,7 +1508,7 @@ def emit_uvw_conv_t_backward(meta, spec, path_tile, threads, task_begin):
     lines += ["    }", "    if (lane < 8) {"]
     lines += [f"        r_partial[(warp * {d1} + {i}) * {column_tile} + {part * 8} + lane] = r{i}_{part};"
               for i in range(d1) for part in range(column_parts)]
-    lines += ["    }", "    __syncthreads();", "    if (warp == 0) {"]
+    lines += ["    }", f"    {barrier}", "    if (warp == 0) {"]
     lines += [f"        float dy{j} = 0.f;" for j in range(d2)]
     for part in range(column_tile // 32):
         lines += ["        {", f"            const int column = column_base + {part * 32} + lane;"]
@@ -1445,10 +1529,32 @@ def emit_uvw_conv_t_backward(meta, spec, path_tile, threads, task_begin):
     return lines, count
 
 
+def warp_tasks_per_block(tile_bytes, shared_limit):
+    tasks = 1
+    while tasks < 4 and 4 * tasks * tile_bytes <= shared_limit:
+        tasks *= 2
+    return tasks
+
+
+def warp_shared_tiles(tiles, tasks_per_block, threads):
+    scratch = []
+    for name, shape in tiles:
+        dimensions = "".join(f"[{extent}]" for extent in shape)
+        scratch.append(f"__shared__ float storage_{name}[{tasks_per_block}]{dimensions};")
+        scratch.append(f"auto &{name} = storage_{name}[threadIdx.x / {threads}];")
+    return scratch
+
+
 def make_uvw_conv_input_gradient_kernel(meta, program, inputs, outputs, kernel_name):
     """Stream eight-lane channel reductions, then consume CG paths in parallel."""
     max_paths = max(spec["path_channels"] for spec in meta["generated_specs"])
-    path_tile = min(128, max(32, 1 << (max_paths - 1).bit_length()))
+    # Bound the number of simultaneously live CG outputs in a warp task.
+    max_components = max(spec["d3"] for spec in meta["generated_specs"])
+    scalar_bytes = 8 if meta.get("dtype") is torch.float64 else 4
+    channel_groups = 32 // 8
+    path_budget = channel_groups * meta["register_bytes"]
+    path_limit = max(32, min(128, path_budget // (max_components * scalar_bytes)))
+    path_tile = min(1 << (path_limit.bit_length() - 1), max(32, 1 << (max_paths - 1).bit_length()))
     threads = path_tile
     x_outputs = {k: v for k, v in program["x"].items() if k in outputs}
     y_outputs = {k: v for k, v in program["y"].items() if k in outputs}
@@ -1456,14 +1562,23 @@ def make_uvw_conv_input_gradient_kernel(meta, program, inputs, outputs, kernel_n
     contractions = {k: v for k, v in program["z"].items() if k in needed_z}
     cases, tasks = [], 0
     max_edge = max(s["edge_channels"] * s["d2"] for s in meta["generated_specs"])
-    max_components = max(s["d3"] for s in meta["generated_specs"])
     t_specs = select_uvw_conv_t_specs(meta, outputs)
+    tiles = [(f"shared_{target}", (max_edge,)) for target in y_outputs]
+    tiles.append(("z", (path_tile, len(contractions) * max_components)))
+    if t_specs:
+        values = max(s["d1"] * min(64, max(32, 1 << (s["out_channels"] - 1).bit_length())) for s in t_specs)
+        tiles.extend((("t_values", (values,)), ("r_partial", (threads // 32 * values,))))
+    tile_bytes = 4 * sum(math.prod(shape) for _, shape in tiles)
+    tasks_per_block = warp_tasks_per_block(tile_bytes, meta["shared_limit"]) if threads == 32 else 1
+    barrier = "__syncwarp();" if tasks_per_block > 1 else "__syncthreads();"
     for spec in meta["generated_specs"]:
         d1, d2, d3 = (spec[k] for k in ("d1", "d2", "d3"))
         xo, yo, oo, wo = (spec[k] for k in ("x_offset", "y_offset", "out_offset", "weight_offset"))
         edges, channels, paths = (spec[k] for k in ("edge_channels", "out_channels", "path_channels"))
         if spec in t_specs:
-            lines, count = emit_uvw_conv_t_backward(meta, spec, path_tile, threads, tasks)
+            lines, count = emit_uvw_conv_t_backward(
+                meta, spec, path_tile, threads, tasks, barrier=barrier,
+            )
             cases.append("\n".join(lines))
             tasks += count
             continue
@@ -1471,16 +1586,16 @@ def make_uvw_conv_input_gradient_kernel(meta, program, inputs, outputs, kernel_n
         lines = [f"if (local < {tasks + count}) {{",
                  f"    const int64_t begin = (local - {tasks}) * {path_tile};"]
         for target in y_outputs:
-            lines.append(f"    for (int i = threadIdx.x; i < {edges * d2}; i += {threads}) shared_{target}[i] = 0.f;")
+            lines.append(f"    for (int i = worker; i < {edges * d2}; i += {threads}) shared_{target}[i] = 0.f;")
         lines += [f"    for (int path = warp * 4 + lane / 8; path < {path_tile}; path += {threads // 8}) {{",
                   f"        const int64_t p = begin + path, u = p / {edges}, v = p % {edges};",
                   f"        const unsigned mask = __ballot_sync(0xffffffffu, p < {paths});",
                   f"        if (p < {paths}) {{"]
         for zname in contractions:
             lines += [f"            float {zname}_{k} = 0.f;" for k in range(d3)]
-        lines += ["#pragma unroll 1", f"            for (int column_base = (lane % 8) * 4; column_base < {channels}; column_base += 32) {{",
+        lines += ["#pragma unroll 1", f"            for (int column_base = lane % 8; column_base < {channels}; column_base += 32) {{",
                   "#pragma unroll", "                for (int value = 0; value < 4; ++value) {",
-                  "                    const int column = column_base + value;",
+                  "                    const int column = column_base + value * 8;",
                   f"                    if (column < {channels}) {{"]
         weights = tuple(dict.fromkeys(w for pairs in contractions.values() for w, _ in pairs))
         gradients = tuple(dict.fromkeys(g for pairs in contractions.values() for _, g in pairs))
@@ -1497,9 +1612,12 @@ def make_uvw_conv_input_gradient_kernel(meta, program, inputs, outputs, kernel_n
         lines += ["            }", "            if (lane % 8 == 0) {"]
         for zi, zname in enumerate(contractions):
             lines += [f"                z[path][{zi * max_components + k}] = {zname}_{k};" for k in range(d3)]
-        lines += ["            }", "        }", "    }", "    __syncthreads();",
-                  f"    if (begin + threadIdx.x < {paths}) {{",
-                  f"        const int64_t p = begin + threadIdx.x, u = p / {edges}, v = p % {edges};"]
+        warp_reduce = bool(y_outputs) and edges < 32 and meta.get("dtype", torch.float32) == torch.float32
+        lines += ["            }", "        }", "    }", f"    {barrier}"]
+        if warp_reduce:
+            lines.append(f"    const unsigned valid=__ballot_sync(0xffffffffu,begin+worker<{paths});")
+        lines += [f"    if (begin + worker < {paths}) {{",
+                  f"        const int64_t p = begin + worker, u = p / {edges}, v = p % {edges};"]
         for axis, targets in (("x", x_outputs), ("y", y_outputs)):
             for target, pairs in targets.items():
                 width = d1 if axis == "x" else d2
@@ -1511,17 +1629,29 @@ def make_uvw_conv_input_gradient_kernel(meta, program, inputs, outputs, kernel_n
                         addr = (f"{name} + int64_t(item) * {meta['in2_dim']} + {yo} + v * {d2} + {j}" if axis == "x" else
                                 f"{name} + int64_t(source_node) * {meta['in1_dim']} + {xo} + u * {d1} + {i}")
                         component = i if axis == "x" else j
-                        lines.append(f"            result[{component}] = fmaf({float_literal(coeff, meta.get('dtype'))} * __ldg({addr}){factor}, z[threadIdx.x][{list(contractions).index(zname) * max_components + k}], result[{component}]);")
+                        lines.append(f"            result[{component}] = fmaf({float_literal(coeff, meta.get('dtype'))} * __ldg({addr}){factor}, z[worker][{list(contractions).index(zname) * max_components + k}], result[{component}]);")
                 for c in sorted({term[0 if axis == "x" else 1] for term in spec["terms"]}):
                     if axis == "x":
                         lines.append(f"            atomicAdd({target} + int64_t(source_node) * {meta['in1_dim']} + {xo} + u * {d1} + {c}, result[{c}]);")
+                    elif warp_reduce:
+                        lines += [
+                            "            {",
+                            f"                float partial=result[{c}];",
+                            "#pragma unroll",
+                            f"                for(int delta={edges};delta<32;delta*=2) {{",
+                            "                    const float other=__shfl_down_sync(valid,partial,delta);",
+                            f"                    if(lane+delta<32 && begin+worker+delta<{paths})partial+=other;",
+                            "                }",
+                            f"                if(lane<{edges})atomicAdd(shared_{target}+v*{d2}+{c},partial);",
+                            "            }",
+                        ]
                     else:
                         lines.append(f"            atomicAdd(shared_{target} + v * {d2} + {c}, result[{c}]);")
                 lines.append("        }")
         lines.append("    }")
-        lines.append("    __syncthreads();")
+        lines.append(f"    {barrier}")
         for target in y_outputs:
-            lines += [f"    for (int i = threadIdx.x; i < {edges * d2}; i += {threads}) {{",
+            lines += [f"    for (int i = worker; i < {edges * d2}; i += {threads}) {{",
                       f"        atomicAdd({target} + int64_t(item) * {meta['in2_dim']} + {yo} + i, shared_{target}[i]);", "    }"]
         lines += ["    return;", "}"]
         cases.append("\n".join(lines))
@@ -1529,24 +1659,25 @@ def make_uvw_conv_input_gradient_kernel(meta, program, inputs, outputs, kernel_n
     parameters = [f"const float* {name}" for name in inputs]
     parameters += ["const int32_t* graph_src", "const int32_t* graph_dst"]
     parameters += [f"float* {name}" for name in outputs]
-    scratch = "\n".join(f"__shared__ float shared_{target}[{max_edge}];" for target in y_outputs)
-    scratch += f"\n__shared__ float z[{path_tile}][{len(contractions) * max_components}];"
-    if t_specs:
-        values = max(s["d1"] * min(64, max(32, 1 << (s["out_channels"] - 1).bit_length())) for s in t_specs)
-        scratch += f"\n__shared__ float t_values[{values}], r_partial[{threads // 32 * values}];"
+    scratch = warp_shared_tiles(tiles, tasks_per_block, threads)
     source = f"""
-__global__ __launch_bounds__({threads}) void {kernel_name}({','.join(parameters)}) {{
-    const int64_t task = blockIdx.x, item = task / {tasks}, local = task % {tasks};
+__global__ __launch_bounds__({threads * tasks_per_block}) void {kernel_name}({','.join(parameters)},int64_t items) {{
+    const int worker = threadIdx.x % {threads};
+    const int64_t item = int64_t(blockIdx.x / {tasks}) * {tasks_per_block} + threadIdx.x / {threads};
+    const int64_t local = blockIdx.x % {tasks};
+    if(item >= items) return;
     const int source_node = graph_src[item], dest_node = graph_dst[item];
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-{textwrap.indent(scratch, '    ')}
+    const int lane = worker % 32, warp = worker / 32;
+{textwrap.indent(chr(10).join(scratch), '    ')}
 {textwrap.indent(chr(10).join(cases), '    ')}
 }}
 """
-    return cuda_source_for_dtype(source, meta.get("dtype", torch.float32)), tasks, threads
+    return cuda_source_for_dtype(source, meta.get("dtype", torch.float32)), f"((items+{tasks_per_block-1})/{tasks_per_block})*{tasks}", threads * tasks_per_block
 
 
-def make_uvw_conv_backward_external_kernel(meta, program, inputs, outputs, kernel_name):
+def make_uvw_conv_backward_external_kernel(
+    meta, program, inputs, outputs, kernel_name, *, parallel_weight_gradients
+):
     """Reuse each weight in both channel and path contractions within a CTA."""
     x_outputs = {k: v for k, v in program["x"].items() if k in outputs}
     y_outputs = {k: v for k, v in program["y"].items() if k in outputs}
@@ -1561,12 +1692,41 @@ def make_uvw_conv_backward_external_kernel(meta, program, inputs, outputs, kerne
     for _, weight in output_products:
         weight_groups.setdefault(weight, {})
     queries = tuple(dict.fromkeys(q for q, _ in output_products))
-    layout = get_uvw_conv_backward_layout(meta, program, outputs)
+    cached_gradients = tuple(dict.fromkeys(
+        grad for products in contractions.values() for _, grad in products
+    ))
+    specs = meta["generated_specs"]
+    source_rows = False
+    if meta.get("full_rate_fp64") and output_products and x_outputs and len(cached_gradients) == 1:
+        # Favor source reuse for wide weight rows when both angular tiles fit in registers.
+        scalar_bytes = torch.float64.itemsize
+        row_bytes = min(spec["out_channels"] for spec in specs) * scalar_bytes
+        tile_bytes = max(spec["d3"] * ((spec["out_channels"] + 7) // 8)
+                         for spec in specs) * scalar_bytes
+        source_rows = row_bytes >= 2 * 128 and 4 * tile_bytes <= 3 * meta["register_bytes"]
+    layout = get_uvw_conv_backward_layout(
+        meta, program, outputs, shared_limit=meta["shared_limit"], source_rows=source_rows,
+    )
     path_tile, column_tile = layout["path_tile"], layout["column_tile"]
     threads, groups = layout["threads"], layout["groups"]
     max_components = layout["components"]
     z_stride, partial_stride = layout["z_stride"], layout["partial_stride"]
-    node_centered = bool(x_outputs)
+    # Prefer contiguous weight traffic when it dominates the extra dX atomics.
+    weight_cells = len(weight_groups) * sum(
+        spec["path_channels"] * spec["out_channels"] for spec in meta["generated_specs"]
+    )
+    atomic_elements = 2 * len(x_outputs) * sum(
+        spec["path_channels"] * spec["d1"] for spec in meta["generated_specs"]
+    )
+    node_centered = bool(source_rows) or atomic_elements * 4 > weight_cells
+    scalar_registers = 2 if meta.get("dtype", torch.float32) == torch.float64 else 1
+    shared_gradient_budget = bool(output_products) and parallel_weight_gradients
+    tasks_per_block = 1
+    if not node_centered and output_products and path_tile <= 32 and groups >= 4:
+        warp_bytes = layout["shared_bytes"] - (groups - 4) * partial_stride * scalar_registers * 4
+        if warp_bytes * 4 <= meta["shared_limit"]:
+            groups, threads, tasks_per_block = 4, 32, 4
+    barrier = "__syncwarp();" if tasks_per_block > 1 else "__syncthreads();"
     tasks, cases = 0, []
     for spec in meta["generated_specs"]:
         d1, d2, d3 = (spec[k] for k in ("d1", "d2", "d3"))
@@ -1581,31 +1741,49 @@ def make_uvw_conv_backward_external_kernel(meta, program, inputs, outputs, kerne
                       "        const EdgeIndex item=edge_by_src[position];",
                       "        const int dest_node=graph_dst[item];"]
         for target in y_outputs:
-            lines.append(f"    for(int i=threadIdx.x;i<{edges*d2};i+={threads})edge_{target}[i]=0.f;")
+            lines.append(f"    for(int i=worker;i<{edges*d2};i+={threads})edge_{target}[i]=0.f;")
         for target in e_outputs:
-            lines.append(f"    if(threadIdx.x==0)scalar_{target}=0.f;")
-        lines += [f"    for(int i=threadIdx.x;i<{path_tile*z_stride};i+={threads})z[i]=0.f;", "    __syncthreads();"]
+            lines.append(f"    if(worker==0)scalar_{target}=0.f;")
+        lines += [f"    for(int i=worker;i<{path_tile*z_stride};i+={threads})z[i]=0.f;", f"    {barrier}"]
         for qi, query in enumerate(queries):
-            lines += [f"    if(threadIdx.x<{path_tile} && begin+threadIdx.x<{paths}) {{",
-                      f"        const int64_t p=begin+threadIdx.x,u=p/{edges},v=p%{edges};",
+            lines += [f"    if(worker<{path_tile} && begin+worker<{paths}) {{",
+                      f"        const int64_t p=begin+worker,u=p/{edges},v=p%{edges};",
                       *[f"        float z{k}=0.f;" for k in range(d3)],
                       textwrap.indent(emit_cg_source(meta, spec, pairs=program["cg"][query], x_row="source_node"), '        '),
-                      *[f"        query_values[({qi}*{path_tile}+threadIdx.x)*{max_components}+{k}]=z{k};" for k in range(d3)], "    }"]
+                      *[f"        query_values[({qi}*{path_tile}+worker)*{max_components}+{k}]=z{k};" for k in range(d3)], "    }"]
         if queries:
-            lines.append("    __syncthreads();")
+            lines.append(f"    {barrier}")
         weight_items = tuple(weight_groups.items())
-        cached_gradients = tuple(dict.fromkeys(
-            grad for products in contractions.values() for _, grad in products
-        ))
         ncolumns = (min(channels, column_tile) + 7) // 8
+        gradient_stride = ncolumns * 8
+        gradient_elements = len(cached_gradients) * d3 * gradient_stride
+        # These input gradients are dead when the output reduction takes this tile.
+        stage_gradients = (
+            shared_gradient_budget
+            and ncolumns * d3 * len(cached_gradients) * scalar_registers >= 16
+            and (scalar_registers == 1 or len(cached_gradients) > 1)
+            and gradient_elements <= groups * partial_stride
+        )
         lines += ["    {", f"        for(int column_base=0;column_base<{channels};column_base+={column_tile}) {{"]
-        for grad in cached_gradients:
-            lines += [f"            float cached_{grad}[{ncolumns*d3}]={{}};",
-                      "#pragma unroll", f"            for(int tile=0;tile<{ncolumns};++tile) {{",
-                      "                const int column=column_base+tile*8+lane;", f"                if(column<{channels}) {{"]
-            for k in range(d3):
-                lines.append(f"                    cached_{grad}[tile*{d3}+{k}]=__ldg({grad}+int64_t(dest_node)*{meta['out_dim']}+{oo}+column*{d3}+{k});")
-            lines += ["                }", "            }"]
+        if stage_gradients:
+            for gi, grad in enumerate(cached_gradients):
+                lines += [
+                    f"            for(int i=worker;i<{d3 * gradient_stride};i+={threads}) {{",
+                    f"                const int c=i/{d3}, k=i%{d3};",
+                    "                const int column=column_base+c;",
+                    f"                output_partial[({gi * d3}+k)*{gradient_stride}+c]=column<{channels}"
+                    f" ? __ldg({grad}+int64_t(dest_node)*{meta['out_dim']}+{oo}+column*{d3}+k) : 0.f;",
+                    "            }",
+                ]
+            lines.append(f"            {barrier}")
+        else:
+            for grad in cached_gradients:
+                lines += [f"            float cached_{grad}[{ncolumns*d3}]={{}};",
+                          "#pragma unroll", f"            for(int tile=0;tile<{ncolumns};++tile) {{",
+                          "                const int column=column_base+tile*8+lane;", f"                if(column<{channels}) {{"]
+                for k in range(d3):
+                    lines.append(f"                    cached_{grad}[tile*{d3}+{k}]=__ldg({grad}+int64_t(dest_node)*{meta['out_dim']}+{oo}+column*{d3}+{k});")
+                lines += ["                }", "            }"]
         if output_products:
             lines.append(f"            float output_accum[{ncolumns*d3}]={{}};")
         for first in range(0, len(weight_items), 2):
@@ -1634,7 +1812,12 @@ def make_uvw_conv_backward_external_kernel(meta, program, inputs, outputs, kerne
                 lines.append(f"                            const float value_{weight}=__ldg({weight}+int64_t(item)*{meta['weight_numel']}+{wo}+(begin+row)*{channels}+column);")
             for grad in gradients:
                 for k in range(d3):
-                    lines.append(f"                            const float value_{grad}{k}=cached_{grad}[tile*{d3}+{k}];")
+                    if stage_gradients:
+                        offset = (cached_gradients.index(grad) * d3 + k) * gradient_stride
+                        grad_value = f"output_partial[{offset}+tile*8+lane]"
+                    else:
+                        grad_value = f"cached_{grad}[tile*{d3}+{k}]"
+                    lines.append(f"                            const float value_{grad}{k}={grad_value};")
             for zi, products in updates.items():
                 for weight, grad in products:
                     for k in range(d3):
@@ -1652,19 +1835,21 @@ def make_uvw_conv_backward_external_kernel(meta, program, inputs, outputs, kerne
             lines.append("                }")
             lines.append("            }")
         if output_products:
+            if stage_gradients:
+                lines.append(f"            {barrier}")
             lines += ["#pragma unroll", f"            for(int tile=0;tile<{ncolumns};++tile)",
                       "#pragma unroll", f"            for(int k=0;k<{d3};++k)",
                       f"            output_partial[group*{partial_stride}+(tile*8+lane)*{max_components}+k]=output_accum[tile*{d3}+k];",
-                      "            __syncthreads();", f"            for(int i=threadIdx.x;i<min({column_tile},{channels}-column_base)*{d3};i+={threads}) {{",
+                      f"            {barrier}", f"            for(int i=worker;i<min({column_tile},{channels}-column_base)*{d3};i+={threads}) {{",
                       f"                const int column=i/{d3},k=i%{d3};float value=0.f;",
                       "#pragma unroll", f"                for(int p=0;p<{groups};++p)value+=output_partial[p*{partial_stride}+column*{max_components}+k];",
-                      f"                atomicAdd(gg+int64_t(dest_node)*{meta['out_dim']}+{oo}+(column_base+column)*{d3}+k,value);", "            }", "            __syncthreads();"]
+                      f"                atomicAdd(gg+int64_t(dest_node)*{meta['out_dim']}+{oo}+(column_base+column)*{d3}+k,value);", "            }", f"            {barrier}"]
         lines += ["        }", "    }"]
-        lines.append("    __syncthreads();")
+        lines.append(f"    {barrier}")
         if y_outputs:
-            lines.append(f"    const unsigned valid_path_mask=__ballot_sync(physical_warp_mask,threadIdx.x<{path_tile} && begin+threadIdx.x<{paths});")
-        lines += [f"    if(threadIdx.x<{path_tile} && begin+threadIdx.x<{paths}) {{",
-                  f"        const int row=threadIdx.x;const int64_t p=begin+row,u=p/{edges},v=p%{edges};"]
+            lines.append(f"    const unsigned valid_path_mask=__ballot_sync(physical_warp_mask,worker<{path_tile} && begin+worker<{paths});")
+        lines += [f"    if(worker<{path_tile} && begin+worker<{paths}) {{",
+                  f"        const int row=worker;const int64_t p=begin+row,u=p/{edges},v=p%{edges};"]
         for axis, targets in (("x", x_outputs), ("y", y_outputs)):
             for target, pairs in targets.items():
                 width = d1 if axis == "x" else d2
@@ -1699,13 +1884,13 @@ def make_uvw_conv_backward_external_kernel(meta, program, inputs, outputs, kerne
                 lines += [f"                value=fmaf(z{k},z[row*{z_stride}+{zi*d3+k}],value);" for k in range(d3)]
                 lines.append("            }")
             lines += [f"            atomicAdd(&scalar_{target},value);", "        }"]
-        lines += ["    }", "    __syncthreads();"]
+        lines += ["    }", f"    {barrier}"]
         for target in y_outputs:
-            lines.append(f"    for(int i=threadIdx.x;i<{edges*d2};i+={threads})atomicAdd({target}+int64_t(item)*{meta['in2_dim']}+{yo}+i,edge_{target}[i]);")
+            lines.append(f"    for(int i=worker;i<{edges*d2};i+={threads})atomicAdd({target}+int64_t(item)*{meta['in2_dim']}+{yo}+i,edge_{target}[i]);")
         for target in e_outputs:
-            lines.append(f"    if(threadIdx.x==0)atomicAdd({target}+item,scalar_{target});")
+            lines.append(f"    if(worker==0)atomicAdd({target}+item,scalar_{target});")
         if node_centered:
-            lines += ["    __syncthreads();", "}", f"if(threadIdx.x<{path_tile} && begin+threadIdx.x<{paths}) {{", f"    const int64_t u=(begin+threadIdx.x)/{edges};"]
+            lines += [f"    {barrier}", "}", f"if(worker<{path_tile} && begin+worker<{paths}) {{", f"    const int64_t u=(begin+worker)/{edges};"]
             for target in x_outputs:
                 for c in sorted({term[0] for term in spec["terms"]}):
                     lines.append(f"    atomicAdd({target}+int64_t(source_node)*{meta['in1_dim']}+{xo}+u*{d1}+{c},node_{target}[{c}]);")
@@ -1722,44 +1907,62 @@ def make_uvw_conv_backward_external_kernel(meta, program, inputs, outputs, kerne
         f"const int64_t task=blockIdx.x,source_node=task/{tasks*BACKWARD_NEIGHBOR_SPLITS},partition=task/{tasks}%{BACKWARD_NEIGHBOR_SPLITS},local=task%{tasks};\n"
         "if(src_rowptr[source_node]+partition>=src_rowptr[source_node+1]) return;"
         if node_centered else
-        f"const int64_t task=blockIdx.x,item=task/{tasks},local=task%{tasks};\n"
+        f"const int64_t item=int64_t(blockIdx.x/{tasks})*{tasks_per_block}+threadIdx.x/{threads};\n"
+        f"const int64_t local=blockIdx.x%{tasks};\n"
+        "if(item>=items) return;\n"
         "const int source_node=graph_src[item],dest_node=graph_dst[item];"
     )
-    scratch = [f"__shared__ float z[{path_tile*z_stride}];"]
-    scratch.extend(f"__shared__ float edge_{name}[{max(s['edge_channels']*s['d2'] for s in meta['generated_specs'])}];" for name in y_outputs)
-    scratch.extend(f"__shared__ float scalar_{name};" for name in e_outputs)
+    tiles = [("z", (path_tile * z_stride,))]
+    edge_slots = max(s["edge_channels"] * s["d2"] for s in meta["generated_specs"])
+    tiles.extend((f"edge_{name}", (edge_slots,)) for name in y_outputs)
+    tiles.extend((f"scalar_{name}", ()) for name in e_outputs)
     if queries:
-        scratch.append(f"__shared__ float query_values[{len(queries)*path_tile*max_components}];")
+        tiles.append(("query_values", (len(queries) * path_tile * max_components,)))
     if output_products:
-        scratch.append(f"__shared__ float output_partial[{groups*partial_stride}];")
+        tiles.append(("output_partial", (groups * partial_stride,)))
+    scratch = warp_shared_tiles(tiles, tasks_per_block, threads)
+    block_threads = threads * tasks_per_block
+    launch_bounds = f"{block_threads},6" if shared_gradient_budget and scalar_registers == 1 and block_threads == 128 else str(block_threads)
     source = f"""
-__global__ __launch_bounds__({threads}) void {kernel_name}({','.join(parameters)}) {{
+__global__ __launch_bounds__({launch_bounds}) void {kernel_name}({','.join(parameters)},int64_t items) {{
 {textwrap.indent(task_decode, '    ')}
-    const int lane = threadIdx.x % 8, group = threadIdx.x / 8, warp_lane = threadIdx.x % 32;
+    const int worker=threadIdx.x%{threads};
+    const int lane = worker % 8, group = worker / 8, warp_lane = worker % 32;
     const unsigned physical_warp_mask = 0x{(1 << min(threads,32))-1:08x}u;
-{textwrap.indent(''.join(scratch), '    ')}
+{textwrap.indent(chr(10).join(scratch), '    ')}
 {textwrap.indent(chr(10).join(cases), '    ')}
 }}
 """
-    return cuda_source_for_dtype(source, meta.get("dtype", torch.float32)), tasks, threads
+    return cuda_source_for_dtype(source, meta.get("dtype", torch.float32)), tasks, block_threads, node_centered, tasks_per_block
 
 
 def make_uvw_conv_weight_gradient_kernel(
     meta, program, inputs, outputs, kernel_name, *, static_columns=False,
 ):
     """Write the actual path/column cells after cooperative CG and gradient gathers."""
-    path_tile, column_tile, threads = 64, 64, 128
+    max_paths = max(spec["path_channels"] for spec in meta["generated_specs"])
+    max_columns = max(spec["out_channels"] for spec in meta["generated_specs"])
+    path_tile = min(64, max(8, 1 << (max_paths - 1).bit_length()))
+    column_tile = min(64, max(8, 1 << (max_columns - 1).bit_length()))
+    threads = 128
     max_components = max(spec["d3"] for spec in meta["generated_specs"])
     queries = tuple(dict.fromkeys(q for target in outputs for q, _ in program["w"][target]))
     gradients = tuple(dict.fromkeys(g for target in outputs for _, g in program["w"][target]))
     scalar_bytes = 8 if meta.get("dtype") == torch.float64 else 4
-    while max_components * (len(queries)*path_tile + len(gradients)*column_tile) * scalar_bytes > 47*1024:
+    while max_components * (len(queries)*path_tile + len(gradients)*column_tile) * scalar_bytes > meta["shared_limit"]:
         if column_tile > 1:
             column_tile //= 2
         elif path_tile > 1:
             path_tile //= 2
         else:
             raise ValueError("Weight-gradient tile exceeds shared memory capacity")
+    tile_bytes = max_components * (len(queries) * path_tile + len(gradients) * column_tile) * scalar_bytes
+    tasks_per_block = 1
+    if path_tile <= 32 and column_tile <= 32:
+        tasks_per_block = warp_tasks_per_block(tile_bytes, meta["shared_limit"])
+        if tasks_per_block > 1:
+            threads = 32
+    barrier = "__syncwarp();" if tasks_per_block > 1 else "__syncthreads();"
     cases, tasks = [], 0
     for spec in meta["generated_specs"]:
         d3, channels, paths = (spec[k] for k in ("d3", "out_channels", "path_channels"))
@@ -1771,45 +1974,45 @@ def make_uvw_conv_weight_gradient_kernel(
                  f"    const int rows = int(min(int64_t({path_tile}), int64_t({paths}) - begin));",
                  f"    const int columns = min({column_tile}, {channels} - column);"]
         for qi, q in enumerate(queries):
-            lines += [f"    if (threadIdx.x < {path_tile} && begin + threadIdx.x < {paths}) {{",
-                      f"        const int64_t p = begin + threadIdx.x, u = p / {spec['edge_channels']}, v = p % {spec['edge_channels']};"]
+            lines += [f"    if (worker < {path_tile} && begin + worker < {paths}) {{",
+                      f"        const int64_t p = begin + worker, u = p / {spec['edge_channels']}, v = p % {spec['edge_channels']};"]
             lines += [f"        float z{k} = 0.f;" for k in range(d3)]
             lines.append(textwrap.indent(emit_cg_source(meta, spec, pairs=program["cg"][q], x_row="source_node"), '        '))
-            lines += [f"        q[{qi}][threadIdx.x][{k}] = z{k};" for k in range(d3)]
+            lines += [f"        q[{qi}][worker][{k}] = z{k};" for k in range(d3)]
             lines.append("    }")
         for gi, grad in enumerate(gradients):
-            lines += [f"    for (int i = threadIdx.x; i < {column_tile * d3}; i += {threads}) {{",
+            lines += [f"    for (int i = worker; i < {column_tile * d3}; i += {threads}) {{",
                       f"        const int c = i / {d3}, k = i % {d3};",
                       f"        if (column + c < {channels}) grad[{gi}][c][k] = __ldg({grad} + int64_t(dest_node) * {meta['out_dim']} + {spec['out_offset']} + (column + c) * {d3} + k);",
                       "    }"]
-        lines.append("    __syncthreads();")
-        worker = ["const int column_shift=min(5,32-__clz(unsigned(columns-1)));",
+        lines.append(f"    {barrier}")
+        column_body = ["const int column_shift=min(5,32-__clz(unsigned(columns-1)));",
                   "const int column_width=1<<column_shift;",
-                  "const int c=threadIdx.x&(column_width-1);",
+                  "const int c=worker&(column_width-1);",
                   f"const int row_stride={threads}>>column_shift;"]
         column_parts = (column_tile + 31) // 32
         for gi, g in enumerate(gradients):
             for part in range(column_parts):
                 for k in range(d3):
-                    worker.append(f"const float cached_{g}_{part}_{k}=c+{part}*column_width<columns?grad[{gi}][c+{part}*column_width][{k}]:0.f;")
-        worker += [f"for(int row=threadIdx.x>>column_shift;row<rows;row+=row_stride) {{"]
+                    column_body.append(f"const float cached_{g}_{part}_{k}=c+{part}*column_width<columns?grad[{gi}][c+{part}*column_width][{k}]:0.f;")
+        column_body += [f"for(int row=worker>>column_shift;row<rows;row+=row_stride) {{"]
         for qi, query in enumerate(queries):
             for k in range(d3):
-                worker.append(f"    const float row_{query}_{k}=q[{qi}][row][{k}];")
+                column_body.append(f"    const float row_{query}_{k}=q[{qi}][row][{k}];")
         for part in range(column_parts):
-            worker += [f"    if(c+{part}*column_width<columns) {{"]
+            column_body += [f"    if(c+{part}*column_width<columns) {{"]
             for target in outputs:
-                worker.append(f"        float value_{target}=0.f;")
+                column_body.append(f"        float value_{target}=0.f;")
                 for query, grad in program["w"][target]:
                     for k in range(d3):
-                        worker.append(f"        value_{target}=fmaf(row_{query}_{k},cached_{grad}_{part}_{k},value_{target});")
-                worker.append(f"        {target}[int64_t(item)*{meta['weight_numel']}+{spec['weight_offset']}+(begin+row)*{channels}+column+c+{part}*column_width]=value_{target};")
-            worker.append("    }")
-        worker.append("}")
+                        column_body.append(f"        value_{target}=fmaf(row_{query}_{k},cached_{grad}_{part}_{k},value_{target});")
+                column_body.append(f"        {target}[int64_t(item)*{meta['weight_numel']}+{spec['weight_offset']}+(begin+row)*{channels}+column+c+{part}*column_width]=value_{target};")
+            column_body.append("    }")
+        column_body.append("}")
         if static_columns:
             lines += ["    auto store_columns = [&](auto column_count) {",
                       "        constexpr int columns = decltype(column_count)::value;"]
-            lines += worker
+            lines += column_body
             lines.append("    };")
             tail = channels % column_tile
             if channels <= column_tile:
@@ -1820,26 +2023,32 @@ def make_uvw_conv_weight_gradient_kernel(
             else:
                 lines.append(f"    store_columns(std::integral_constant<int,{column_tile}>{{}});")
         else:
-            lines += worker
+            lines += column_body
         lines += ["    return;", "}"]
         cases.append("\n".join(lines))
         tasks += count
     parameters = [f"const float* {name}" for name in inputs]
     parameters += ["const int32_t* graph_src", "const int32_t* graph_dst"]
     parameters += [f"float* {name}" for name in outputs]
+    block_threads = threads * tasks_per_block
     source = f"""
-__global__ __launch_bounds__({threads})
-    void {kernel_name}({','.join(parameters)}) {{
-    const int64_t task = blockIdx.x, item = task / {tasks}, local = task % {tasks};
+__global__ __launch_bounds__({block_threads})
+    void {kernel_name}({','.join(parameters)},int64_t items) {{
+    const int tile = threadIdx.x / {threads}, worker = threadIdx.x % {threads};
+    const int64_t item = int64_t(blockIdx.x / {tasks}) * {tasks_per_block} + tile;
+    const int64_t local = blockIdx.x % {tasks};
+    if(item >= items) return;
     const int source_node = graph_src[item], dest_node = graph_dst[item];
-    __shared__ float q[{len(queries)}][{path_tile}][{max_components}];
-    __shared__ float grad[{len(gradients)}][{column_tile}][{max_components}];
+    __shared__ float q_storage[{tasks_per_block}][{len(queries)}][{path_tile}][{max_components}];
+    __shared__ float g_storage[{tasks_per_block}][{len(gradients)}][{column_tile}][{max_components}];
+    auto &q=q_storage[tile];
+    auto &grad=g_storage[tile];
 {textwrap.indent(chr(10).join(cases), '    ')}
 }}
 """
     if static_columns:
         source = "#include <type_traits>\n" + source
-    return cuda_source_for_dtype(source, meta.get("dtype", torch.float32)), tasks, threads
+    return cuda_source_for_dtype(source, meta.get("dtype", torch.float32)), f"((items+{tasks_per_block-1})/{tasks_per_block})*{tasks}", block_threads
 
 
 def make_external_backward_source(meta, program, inputs, outputs, phase, *, env=False):
@@ -1875,12 +2084,12 @@ def make_external_backward_source(meta, program, inputs, outputs, phase, *, env=
                     continue
             name = f"{prefix}_fused_{index}_fp32"
             if index == 0:
-                kernel, tasks, threads = make_uvw_conv_input_gradient_kernel(
+                kernel, grid, threads = make_uvw_conv_input_gradient_kernel(
                     phase_meta, program, inputs, phase_outputs, name
                 )
             else:
                 name = f"{prefix}_weight_fp32"
-                kernel, tasks, threads = make_uvw_conv_weight_gradient_kernel(
+                kernel, grid, threads = make_uvw_conv_weight_gradient_kernel(
                     phase_meta, program, inputs, phase_outputs, name, static_columns=True
                 )
             kernels.append(kernel)
@@ -1889,7 +2098,8 @@ def make_external_backward_source(meta, program, inputs, outputs, phase, *, env=
                 f"{name}.data_ptr<float>()" for name in phase_outputs
             )
             branch_stream = "stream" if not branches else f"state.streams[{len(branches) - 1}]"
-            branches.append([f"{name}<<<items*{tasks},{threads},0,{branch_stream}>>>({args});"])
+            args += ",items"
+            branches.append([f"{name}<<<{grid},{threads},0,{branch_stream}>>>({args});"])
     else:
         groups = {}
         for spec in meta["generated_specs"]:
@@ -1904,16 +2114,25 @@ def make_external_backward_source(meta, program, inputs, outputs, phase, *, env=
             if phase_outputs:
                 suffix = "_".join(str(part) for part in key)
                 name = f"{prefix}_fused_{suffix}_fp32"
-                generate = make_uvw_conv_tr_kernel if tr_axis else make_uvw_conv_backward_external_kernel
-                kernel, tasks, threads = generate(group_meta, program, inputs, phase_outputs, name)
+                if tr_axis:
+                    kernel, tasks, threads = make_uvw_conv_tr_kernel(
+                        group_meta, program, inputs, phase_outputs, name
+                    )
+                    node_centered, tasks_per_block = False, 1
+                else:
+                    kernel, tasks, threads, node_centered, tasks_per_block = make_uvw_conv_backward_external_kernel(
+                        group_meta, program, inputs, phase_outputs, name,
+                        parallel_weight_gradients=bool(weight_outputs),
+                    )
                 kernels.append(kernel)
-                node_centered = not tr_axis and any(name in program["x"] for name in phase_outputs)
                 args = ",".join(f"{name}.data_ptr<float>()" for name in inputs)
                 args += ",src.data_ptr<int32_t>(),dst.data_ptr<int32_t>()"
                 if node_centered:
                     args += ",src_rowptr.data_ptr<EdgeIndex>(),edge_by_src.data_ptr<EdgeIndex>()"
                 args += "," + ",".join(f"{name}.data_ptr<float>()" for name in phase_outputs)
-                grid = f"nodes*{BACKWARD_NEIGHBOR_SPLITS}" if node_centered else "items"
+                grid = f"nodes*{BACKWARD_NEIGHBOR_SPLITS}" if node_centered else f"((items+{tasks_per_block-1})/{tasks_per_block})"
+                if not tr_axis:
+                    args += ",items"
                 branch_stream = "stream" if not main_branch else f"state.streams[{len(main_branch) - 1}]"
                 main_branch.append(f"{name}<<<{grid}*{tasks},{threads},0,{branch_stream}>>>({args});")
             if not tr_axis and weight_outputs:
@@ -1924,14 +2143,14 @@ def make_external_backward_source(meta, program, inputs, outputs, phase, *, env=
         for components, specs in weight_groups.items():
             name = f"{prefix}_weight_d{components}_fp32"
             group_meta = {**meta, "generated_specs": specs}
-            kernel, tasks, threads = make_uvw_conv_weight_gradient_kernel(
+            kernel, grid, threads = make_uvw_conv_weight_gradient_kernel(
                 group_meta, program, inputs, weight_outputs, name
             )
             kernels.append(kernel)
             args = ",".join(f"{name}.data_ptr<float>()" for name in inputs)
             args += ",src.data_ptr<int32_t>(),dst.data_ptr<int32_t>()"
             args += "," + ",".join(f"{name}.data_ptr<float>()" for name in weight_outputs)
-            weight_branch.append(f"{name}<<<items*{tasks},{threads},0,{branch_stream}>>>({args});")
+            weight_branch.append(f"{name}<<<{grid},{threads},0,{branch_stream}>>>({args},items);")
         if weight_branch:
             branches.append(weight_branch)
     if "gg" in outputs and not fused_output:
@@ -2115,9 +2334,10 @@ def run_external(op, order, inputs, graph, *, needs=None, env=False):
         key += (True,)
     if zero_roles:
         key += (zero_roles,)
-    launch = op.external_kernels.get(key)
+    kernels = get_device_kernels(op, inputs[0].device)
+    launch = kernels.external.get(key)
     if launch is None:
-        meta = op.meta
+        meta = kernels.meta
         program = without_zero_directions((ENV_PROGRAMS if env else PROGRAMS)[order], zero_roles)
         active_roles = tuple(name for name, value in zip(roles, inputs) if value is not None)
         source = make_external_backward_source(
@@ -2131,12 +2351,12 @@ def run_external(op, order, inputs, graph, *, needs=None, env=False):
         extension = load_cuda_extension(
             f"""lunatp_uvwconv_{("fwd", "bwd", "double_bwd", "triple_bwd")[order]}_external_{op.dtype_tag}""",
             source,
-            arch=op.arch,
+            arch=kernels.arch,
             use_fast_math=False,
             index_bits=op.index_bits,
         )
         launch = (extension.launch, getattr(extension, "_Streams", None))
-        op.external_kernels[key] = launch
+        kernels.external[key] = launch
 
     function, stream_factory = launch
     arguments = tuple(value for value in inputs if value is not None) if zero_roles else inputs
@@ -2145,7 +2365,7 @@ def run_external(op, order, inputs, graph, *, needs=None, env=False):
     if stream_factory is None:
         result = function(*arguments, *graph_inputs)
     else:
-        state = get_overlap_state(op, inputs[0].device, stream_factory)
+        state = get_overlap_state(kernels, inputs[0].device, stream_factory)
         result = function(state, *arguments, *graph_inputs)
     if needs is None:
         return tuple(result)
@@ -2154,26 +2374,26 @@ def run_external(op, order, inputs, graph, *, needs=None, env=False):
 
 
 def run(op, x, edge_attr, weight, grad_out, *, graph, needs=None):
-    set_arch(op, x.get_device())
     src, dst = graph.src, graph.dst
     num_nodes = graph.num_nodes
     if op.weight_mode == "shared":
+        kernels = get_device_kernels(op, x.device)
         # Frozen edge attributes and weights still require propagation into
         # upstream node features. Reuse the source-CSR input contraction.
         if needs is not None and needs[0] and not any(needs[1:]):
-            if op.input_gradient is None:
+            if kernels.input_gradient is None:
                 extension = load_cuda_extension(
                     f"lunatp_uvwconv_bwd_x_shared_{op.dtype_tag}",
-                    make_uvw_conv_backward_dx_shared_source(op.meta),
-                    arch=op.arch,
+                    make_uvw_conv_backward_dx_shared_source(op.meta, fp64_mma=kernels.fp64_mma),
+                    arch=kernels.arch,
                     use_fast_math=False,
                     index_bits=op.index_bits,
                 )
-                op.input_gradient = getattr(
+                kernels.input_gradient = getattr(
                     extension,
                     f"lunatp_uvwconv_bwd_dx_shared_launch_{op.dtype_tag}",
                 )
-            grad_x = op.input_gradient(
+            grad_x = kernels.input_gradient(
                 edge_attr,
                 weight,
                 grad_out,
@@ -2183,17 +2403,15 @@ def run(op, x, edge_attr, weight, grad_out, *, graph, needs=None):
                 num_nodes,
             )
             return grad_x, None, None
-        if op.node_contraction is None:
-            load_node_contraction(op)
+        node = load_node_contraction(op, kernels)
         if needs is not None and not needs[2]:
-            grad_x, grad_edge = op.launch_dxdy(
+            grad_x, grad_edge = node.launch_dxdy(
                 x, edge_attr, weight, grad_out,
                 graph.src, graph.dst, graph.src_rowptr,
                 graph.edge_ids_by_src, num_nodes,
             )
             return grad_x, grad_edge, None
-        if op.weight_contraction is None:
-            load_weight_contraction(op)
+        weight_kernels = load_weight_contraction(op, kernels)
 
         current_stream = torch.cuda.current_stream(x.device)
         weight_stream = auxiliary_streams(
@@ -2203,7 +2421,7 @@ def run(op, x, edge_attr, weight, grad_out, *, graph, needs=None):
         # first see caller inputs, and the caller joins before returning.
         weight_stream.wait_stream(current_stream)
         with torch.cuda.stream(weight_stream):
-            q = op.precontract_q(
+            q = weight_kernels.precontract_q(
                 x,
                 edge_attr,
                 graph.src,
@@ -2211,9 +2429,9 @@ def run(op, x, edge_attr, weight, grad_out, *, graph, needs=None):
                 graph.dst_rowptr,
                 num_nodes,
             )
-            grad_weight = op.weight_reduce.launch(q, grad_out)
+            grad_weight = weight_kernels.reduce.launch(q, grad_out)
             del q
-        grad_x, grad_edge = op.launch_dxdy(
+        grad_x, grad_edge = node.launch_dxdy(
             x,
             edge_attr,
             weight,
@@ -2230,54 +2448,51 @@ def run(op, x, edge_attr, weight, grad_out, *, graph, needs=None):
     return run_external(op, 1, (x, edge_attr, weight, grad_out), graph, needs=needs)
 
 
-def load_node_contraction(op):
-    extension = load_cuda_extension(
-        f"lunatp_uvwconv_bwd_xy_shared_{op.dtype_tag}",
-        make_uvw_conv_backward_dxdy_shared_source(op.meta),
-        arch=op.arch,
-        use_fast_math=False,
-        index_bits=op.index_bits,
-    )
-    op.precontract_z = getattr(
-        extension, f"lunatp_uvwconv_bwd_xy_source_z_{op.dtype_tag}"
-    )
-    op.precontract_z_pair = getattr(
-        extension, f"lunatp_uvwconv_bwd_xy_source_z_pair_{op.dtype_tag}"
-    )
-    op.pair_from_z = getattr(
-        extension, f"lunatp_uvwconv_bwd_xy_source_pair_from_z_{op.dtype_tag}"
-    )
-    op.launch_dxdy = getattr(
-        extension, f"lunatp_uvwconv_bwd_dxdy_shared_launch_{op.dtype_tag}"
-    )
-    op.grad_x_from_z = getattr(
-        extension, f"lunatp_uvwconv_bwd_xy_source_x_from_z_{op.dtype_tag}"
-    )
-    op.grad_edge_from_z = getattr(
-        extension, f"lunatp_uvwconv_bwd_xy_source_y_from_z_{op.dtype_tag}"
-    )
-    op.node_contraction = extension
+def load_node_contraction(op, kernels):
+    node = kernels.node_contraction
+    if node is None:
+        extension = load_cuda_extension(
+            f"lunatp_uvwconv_bwd_xy_shared_{op.dtype_tag}",
+            make_uvw_conv_backward_dxdy_shared_source(kernels.meta, fp64_mma=kernels.fp64_mma),
+            arch=kernels.arch,
+            use_fast_math=False,
+            index_bits=op.index_bits,
+        )
+        tag = op.dtype_tag
+        node = SimpleNamespace(
+            precontract_z=getattr(extension, f"lunatp_uvwconv_bwd_xy_source_z_{tag}"),
+            precontract_z_pair=getattr(extension, f"lunatp_uvwconv_bwd_xy_source_z_pair_{tag}"),
+            pair_from_z=getattr(extension, f"lunatp_uvwconv_bwd_xy_source_pair_from_z_{tag}"),
+            launch_dxdy=getattr(extension, f"lunatp_uvwconv_bwd_dxdy_shared_launch_{tag}"),
+            grad_x_from_z=getattr(extension, f"lunatp_uvwconv_bwd_xy_source_x_from_z_{tag}"),
+            grad_edge_from_z=getattr(extension, f"lunatp_uvwconv_bwd_xy_source_y_from_z_{tag}"),
+        )
+        kernels.node_contraction = node
+    return node
 
 
-def load_weight_contraction(op):
-    extension = load_tp_extension(
-        f"lunatp_uvwconv_bwd_weight_precontract_shared_{op.dtype_tag}",
-        make_uvw_conv_backward_dw_preprocess_shared_source(op.meta),
-        max_channels=max(op.meta["max_in_channels"], op.meta["max_out_channels"]),
-        index_bits=op.index_bits,
-        arch=op.arch,
-    )
-    op.weight_reduce = load_cuda_extension(
-        f"lunatp_uvwconv_bwd_weight_shared_{op.dtype_tag}",
-        make_uvw_conv_weight_cutlass_source(op.meta),
-        arch=op.arch,
-        use_fast_math=False,
-        index_bits=op.index_bits,
-    )
-    op.precontract_q = getattr(
-        extension, f"lunatp_uvwconv_bwd_weight_grouped_q_launch_{op.dtype_tag}"
-    )
-    op.precontract_q_pair = getattr(
-        extension, f"lunatp_uvwconv_bwd_weight_grouped_q_pair_launch_{op.dtype_tag}"
-    )
-    op.weight_contraction = extension
+def load_weight_contraction(op, kernels):
+    weight = kernels.weight_contraction
+    if weight is None:
+        tag = op.dtype_tag
+        extension = load_tp_extension(
+            f"lunatp_uvwconv_bwd_weight_precontract_shared_{tag}",
+            make_uvw_conv_backward_dw_preprocess_shared_source(kernels.meta),
+            max_channels=max(op.meta["max_in_channels"], op.meta["max_out_channels"]),
+            index_bits=op.index_bits,
+            arch=kernels.arch,
+        )
+        reduce = load_cuda_extension(
+            f"lunatp_uvwconv_bwd_weight_shared_{tag}",
+            make_uvw_conv_weight_cutlass_source(kernels.meta, fp64_mma=kernels.fp64_mma),
+            arch=kernels.arch,
+            use_fast_math=False,
+            index_bits=op.index_bits,
+        )
+        weight = SimpleNamespace(
+            precontract_q=getattr(extension, f"lunatp_uvwconv_bwd_weight_grouped_q_launch_{tag}"),
+            precontract_q_pair=getattr(extension, f"lunatp_uvwconv_bwd_weight_grouped_q_pair_launch_{tag}"),
+            reduce=reduce,
+        )
+        kernels.weight_contraction = weight
+    return weight

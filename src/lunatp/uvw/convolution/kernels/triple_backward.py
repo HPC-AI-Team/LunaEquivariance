@@ -4,7 +4,7 @@ from __future__ import annotations
 import textwrap
 import torch
 from .....utils.precision import cuda_source_for_dtype, float_literal
-from .....utils.extension import load_tp_extension, load_cuda_extension
+from .....utils.extension import load_tp_extension
 from ....utils.runtime import auxiliary_streams
 from ....utils.contractions import ENV_INPUTS, ENV_PROGRAMS, ENV_OUTPUT_SHAPES
 from .backward import (
@@ -14,9 +14,9 @@ from .backward import (
     load_node_contraction,
     load_weight_contraction,
 )
-from .utils import get_uvw_conv_node_layout, set_arch
+from .utils import get_uvw_conv_node_layout, get_device_kernels
 from .double_backward import (
-    make_uvw_conv_output_cutlass_source,
+    load_output_contraction,
     make_uvw_conv_q_shared_source,
 )
 
@@ -393,11 +393,11 @@ def run_envelope_backward(op, order, inputs, graph, needs=None):
     Q retains the original grouped layout and includes edge scalars before
     destination aggregation. Only native CUDA performs the contractions.
     """
-    set_arch(op, inputs[0].get_device())
     if op.weight_mode != "shared":
         return run_external(
             op, order, inputs, graph, needs=needs, env=True
         )
+    kernels = get_device_kernels(op, inputs[0].device)
     program = ENV_PROGRAMS[order]
     outputs = program["outputs"]
     selected = (
@@ -409,8 +409,8 @@ def run_envelope_backward(op, order, inputs, graph, needs=None):
         return (None,) * len(outputs)
 
     key = (order, selected)
-    kernels = op.envelope_backward_kernels.get(key)
-    if kernels is None:
+    entry = kernels.envelope_backward.get(key)
+    if entry is None:
         roles = ENV_INPUTS[: len(inputs)]
         cg_outputs = tuple(
             name
@@ -439,7 +439,7 @@ def run_envelope_backward(op, order, inputs, graph, needs=None):
                 make_uvw_conv_apply_shared_source(op.meta, program, roles, cg_outputs, phase=phase),
                 max_channels=op.meta["max_in_channels"],
                 index_bits=op.index_bits,
-                arch=op.arch,
+                arch=kernels.arch,
             ).launch
         q_launch = None
         if queries:
@@ -448,25 +448,18 @@ def run_envelope_backward(op, order, inputs, graph, needs=None):
                 make_uvw_conv_q_shared_source(op.meta, queries, roles),
                 max_channels=op.meta["max_in_channels"],
                 index_bits=op.index_bits,
-                arch=op.arch,
+                arch=kernels.arch,
             ).launch
-        kernels = apply, q_launch, roles, cg_outputs, needed_z, queries
-        op.envelope_backward_kernels[key] = kernels
+        entry = apply, q_launch, roles, cg_outputs, needed_z, queries
+        kernels.envelope_backward[key] = entry
 
-    apply, q_launch, roles, cg_outputs, needed_z, queries = kernels
+    apply, q_launch, roles, cg_outputs, needed_z, queries = entry
     values = dict(zip(roles, inputs))
-    if needed_z and op.node_contraction is None:
-        load_node_contraction(op)
-    if any(target in program["w"] for target in selected) and op.weight_contraction is None:
-        load_weight_contraction(op)
-    if "gg" in selected and op.output_contraction is None:
-        op.output_contraction = load_cuda_extension(
-            f"lunatp_uvwconv_bwd_output_shared_{op.dtype_tag}",
-            make_uvw_conv_output_cutlass_source(op.meta),
-            arch=op.arch,
-            use_fast_math=False,
-            index_bits=op.index_bits,
-        )
+    node = load_node_contraction(op, kernels) if needed_z else None
+    weight_kernels = (
+        load_weight_contraction(op, kernels) if any(target in program["w"] for target in selected) else None
+    )
+    output = load_output_contraction(op, kernels) if "gg" in selected else None
 
     result = {}
     current_stream = torch.cuda.current_stream(inputs[0].device)
@@ -495,19 +488,19 @@ def run_envelope_backward(op, order, inputs, graph, needs=None):
                     continue
                 if len(products) == 1:
                     query, gradient = products[0]
-                    result[target] = op.weight_reduce.launch(q[query], values[gradient])
+                    result[target] = weight_kernels.reduce.launch(q[query], values[gradient])
                 else:
                     (q0, g0), (q1, g1) = products
-                    result[target] = op.weight_reduce.launch_pair(
+                    result[target] = weight_kernels.reduce.launch_pair(
                         q[q0], q[q1], values[g0], values[g1]
                     )
             if "gg" in selected:
                 (q0, w0), (q1, w1), *remaining = program["forward"]
-                result["gg"] = op.output_contraction.launch_pair(
+                result["gg"] = output.launch_pair(
                     q[q0], q[q1], values[w0], values[w1], graph.num_nodes
                 )
                 for query, weight in remaining:
-                    op.output_contraction.accumulate(
+                    output.accumulate(
                         q[query], values[weight], result["gg"]
                     )
             del q
@@ -518,12 +511,12 @@ def run_envelope_backward(op, order, inputs, graph, needs=None):
             if len(products) == 1:
                 weight, gradient = products[0]
                 z.append(
-                    op.precontract_z(values[weight], values[gradient], graph.num_nodes)
+                    node.precontract_z(values[weight], values[gradient], graph.num_nodes)
                 )
             else:
                 (w0, g0), (w1, g1) = products
                 z.append(
-                    op.precontract_z_pair(
+                    node.precontract_z_pair(
                         values[w0],
                         values[g0],
                         values[w1],
@@ -556,32 +549,20 @@ def run_envelope_backward(op, order, inputs, graph, needs=None):
 def run(
     op, x, edge_attr, weight, grad_out, rx, ry, rw, bx, by, bw, bg, *, graph, needs=None
 ):
-    set_arch(op, x.get_device())
     num_nodes = graph.num_nodes
     if op.weight_mode != "shared":
         return run_external(
             op, 3, (x, edge_attr, weight, grad_out, rx, ry, rw, bx, by, bw, bg),
             graph, needs=needs,
         )
-    if op.node_contraction is None:
-        load_node_contraction(op)
-    if op.weight_contraction is None:
-        load_weight_contraction(op)
-
-    if op.output_contraction is None:
-        op.output_contraction = load_cuda_extension(
-            f"lunatp_uvwconv_bwd_output_shared_{op.dtype_tag}",
-            make_uvw_conv_output_cutlass_source(
-                op.meta
-            ),
-            arch=op.arch,
-            use_fast_math=False,
-            index_bits=op.index_bits,
-        )
+    kernels = get_device_kernels(op, x.device)
+    node = load_node_contraction(op, kernels)
+    weight_kernels = load_weight_contraction(op, kernels)
+    output = load_output_contraction(op, kernels)
 
     with torch.no_grad():
-        node_products = op.precontract_z_pair(weight, bg, bw, grad_out, num_nodes)
-        grad_x = op.grad_x_from_z(
+        node_products = node.precontract_z_pair(weight, bg, bw, grad_out, num_nodes)
+        grad_x = node.grad_x_from_z(
             ry,
             node_products,
             graph.dst,
@@ -589,7 +570,7 @@ def run(
             graph.edge_ids_by_src,
             num_nodes,
         )
-        grad_rx = op.grad_x_from_z(
+        grad_rx = node.grad_x_from_z(
             edge_attr,
             node_products,
             graph.dst,
@@ -597,13 +578,13 @@ def run(
             graph.edge_ids_by_src,
             num_nodes,
         )
-        grad_edge = op.grad_edge_from_z(rx, node_products, graph.src, graph.dst)
-        grad_ry = op.grad_edge_from_z(x, node_products, graph.src, graph.dst)
+        grad_edge = node.grad_edge_from_z(rx, node_products, graph.src, graph.dst)
+        grad_ry = node.grad_edge_from_z(x, node_products, graph.src, graph.dst)
         del node_products
 
-        node_products = op.precontract_z(rw, bg, num_nodes)
+        node_products = node.precontract_z(rw, bg, num_nodes)
         grad_x.add_(
-            op.grad_x_from_z(
+            node.grad_x_from_z(
                 edge_attr,
                 node_products,
                 graph.dst,
@@ -612,12 +593,12 @@ def run(
                 num_nodes,
             )
         )
-        grad_edge.add_(op.grad_edge_from_z(x, node_products, graph.src, graph.dst))
+        grad_edge.add_(node.grad_edge_from_z(x, node_products, graph.src, graph.dst))
         del node_products
 
-        node_products = op.precontract_z(rw, grad_out, num_nodes)
+        node_products = node.precontract_z(rw, grad_out, num_nodes)
         grad_x.add_(
-            op.grad_x_from_z(
+            node.grad_x_from_z(
                 by,
                 node_products,
                 graph.dst,
@@ -626,12 +607,12 @@ def run(
                 num_nodes,
             )
         )
-        grad_edge.add_(op.grad_edge_from_z(bx, node_products, graph.src, graph.dst))
+        grad_edge.add_(node.grad_edge_from_z(bx, node_products, graph.src, graph.dst))
         del node_products
 
-        node_products = op.precontract_z(weight, grad_out, num_nodes)
+        node_products = node.precontract_z(weight, grad_out, num_nodes)
         grad_rx.add_(
-            op.grad_x_from_z(
+            node.grad_x_from_z(
                 by,
                 node_products,
                 graph.dst,
@@ -640,12 +621,12 @@ def run(
                 num_nodes,
             )
         )
-        grad_ry.add_(op.grad_edge_from_z(bx, node_products, graph.src, graph.dst))
+        grad_ry.add_(node.grad_edge_from_z(bx, node_products, graph.src, graph.dst))
         del node_products
 
         # Both consumers read the weight-gradient CG layout directly.
         # Consume two CG families before creating the next; at most two remain live.
-        direction_products = op.precontract_q_pair(
+        direction_products = weight_kernels.precontract_q_pair(
             rx,
             edge_attr,
             x,
@@ -655,7 +636,7 @@ def run(
             graph.dst_rowptr,
             num_nodes,
         )
-        mixed_products = op.precontract_q_pair(
+        mixed_products = weight_kernels.precontract_q_pair(
             bx,
             ry,
             rx,
@@ -665,14 +646,26 @@ def run(
             graph.dst_rowptr,
             num_nodes,
         )
-        grad_weight = op.weight_reduce.launch_pair(
-            direction_products, mixed_products, bg, grad_out
-        )
-        grad_grad_out = op.output_contraction.launch_pair(
+        contract_stream = None
+        # Small output contractions cannot hide the stream fences.
+        if num_nodes * op.meta["weight_numel"] >= 1 << 20:
+            current = torch.cuda.current_stream(x.device)
+            contract_stream = auxiliary_streams(
+                current.device_index, 1, scope=current.cuda_stream,
+            )[0]
+            contract_stream.wait_stream(current)
+        with torch.cuda.stream(contract_stream):
+            grad_weight = weight_kernels.reduce.launch_pair(
+                direction_products, mixed_products, bg, grad_out
+            )
+        grad_grad_out = output.launch_pair(
             direction_products, mixed_products, bw, weight, num_nodes
         )
+        if contract_stream is not None:
+            current.wait_stream(contract_stream)
+            grad_weight.record_stream(current)
         del direction_products, mixed_products
-        grad_products = op.precontract_q_pair(
+        grad_products = weight_kernels.precontract_q_pair(
             bx,
             edge_attr,
             x,
@@ -682,9 +675,10 @@ def run(
             graph.dst_rowptr,
             num_nodes,
         )
-        op.output_contraction.accumulate(grad_products, rw, grad_grad_out)
+        if contract_stream is None:
+            output.accumulate(grad_products, rw, grad_grad_out)
 
-        base_products = op.precontract_q(
+        base_products = weight_kernels.precontract_q(
             x,
             edge_attr,
             graph.src,
@@ -692,7 +686,14 @@ def run(
             graph.dst_rowptr,
             num_nodes,
         )
-        grad_rw = op.weight_reduce.launch_pair(
-            base_products, grad_products, bg, grad_out
-        )
+        if contract_stream is not None:
+            contract_stream.wait_stream(current)
+        with torch.cuda.stream(contract_stream):
+            grad_rw = weight_kernels.reduce.launch_pair(
+                base_products, grad_products, bg, grad_out
+            )
+        if contract_stream is not None:
+            output.accumulate(grad_products, rw, grad_grad_out)
+            current.wait_stream(contract_stream)
+            grad_rw.record_stream(current)
     return grad_x, grad_edge, grad_weight, grad_grad_out, grad_rx, grad_ry, grad_rw

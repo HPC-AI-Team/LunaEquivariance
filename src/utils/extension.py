@@ -25,6 +25,14 @@ def get_device_properties(device: torch.device):
     return torch.cuda.get_device_properties(device)
 
 
+def shared_memory_budget(properties, resident_blocks: int) -> int:
+    """Budget each CTA for the requested residency using the device limits."""
+    per_sm = properties.shared_memory_per_multiprocessor
+    per_block = properties.shared_memory_per_block_optin
+    reserve = per_sm - per_block
+    return max(0, min(per_block, per_sm // resident_blocks - reserve))
+
+
 @lru_cache(maxsize=None)
 def get_cuda_arch(device: torch.device) -> str:
     """Cache the native compilation target for an explicit CUDA device."""

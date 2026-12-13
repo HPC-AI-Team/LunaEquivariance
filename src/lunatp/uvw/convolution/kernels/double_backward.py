@@ -8,7 +8,7 @@ from .....utils.precision import cuda_source_for_dtype
 from .....utils.extension import load_cuda_extension
 from ....utils.runtime import auxiliary_streams
 from .backward import run_external, load_node_contraction, load_weight_contraction
-from .utils import MAX_OUTPUT_SPLITS, TARGET_OUTPUT_BLOCKS, get_uvw_conv_weight_layout, set_arch
+from .utils import MAX_OUTPUT_SPLITS, OUTPUT_BLOCKS_PER_SM, get_uvw_conv_weight_layout, get_device_kernels
 
 
 def make_uvw_conv_q_shared_source(meta, queries, inputs):
@@ -148,8 +148,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
 def make_uvw_conv_output_cutlass_source(meta):
     """Contract grouped Q and weights directly into the node output layout."""
     groups, group_rows, _ = get_uvw_conv_weight_layout(meta["generated_specs"])
-    output_tiles = " + ".join(f"((nodes*int64_t({key[2]})+63)/64)*{(key[1]+63)//64}" for key, _ in groups)
+    tile_m = 32
+    tile_n = 32 if max(key[1] for key, _ in groups) <= 64 else 64
+    target_blocks = meta["multiprocessors"] * OUTPUT_BLOCKS_PER_SM
+    output_tiles = " + ".join(f"((nodes*int64_t({key[2]})+{tile_m-1})/{tile_m})*{(key[1]+tile_n-1)//tile_n}" for key, _ in groups)
     declarations = []
+    max_splits = min(16, max(MAX_OUTPUT_SPLITS, (max(group_rows) + 31) // 32))
     cases = []
     for group, ((offset, channels, d), specs) in enumerate(groups):
         stores = f'atomicAdd(pointer+int64_t(r/{d})*{meta["out_dim"]}+{offset}+int64_t(c)*{d}+r%{d},value);'
@@ -201,8 +205,8 @@ template <typename Iterator> struct OutputIterator{group} : Iterator {{
 }};
 using Gemm{group} = cutlass::gemm::device::GemmUniversal<
 float, cutlass::layout::ColumnMajor, float, cutlass::layout::RowMajor, float, cutlass::layout::RowMajor, float,
-cutlass::arch::OpClassSimt, cutlass::arch::Sm80, cutlass::gemm::GemmShape<64, 64, 8>,
-cutlass::gemm::GemmShape<32, 32, 8>, cutlass::gemm::GemmShape<1, 1, 1>,
+cutlass::arch::OpClassSimt, cutlass::arch::Sm80, cutlass::gemm::GemmShape<{tile_m}, {tile_n}, 8>,
+cutlass::gemm::GemmShape<{tile_m // 2}, {tile_n // 2}, 8>, cutlass::gemm::GemmShape<1, 1, 1>,
 cutlass::epilogue::thread::LinearCombination<float, 1, float, float>,
 cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2, 1, 1, cutlass::arch::OpMultiplyAdd,
 cutlass::ComplexTransform::kNone, cutlass::ComplexTransform::kNone, false, false, false, cutlass::layout::NoPermute,
@@ -217,10 +221,10 @@ case {group}: {{
     OutputIterator{group}<typename Base::OutputTileIterator>,typename Base::AccumulatorFragmentIterator,typename Base::WarpTileIterator,
     typename Base::SharedLoadIterator,typename Base::OutputOp,typename Base::Padding>;
     auto& storage=shared.s{group};
-    const int64_t first_node=int64_t(blockIdx.y)*64/{d};
-    const int row=int64_t(blockIdx.y)*64%{d},column=blockIdx.x*64;
+    const int64_t first_node=int64_t(blockIdx.y)*{tile_m}/{d};
+    const int row=int64_t(blockIdx.y)*{tile_m}%{d},column=blockIdx.x*{tile_n};
     if(first_node>=nodes || column>={channels}) return;
-    const int rows=min(int64_t(64+{d}),(nodes-first_node)*{d});
+    const int rows=min(int64_t({tile_m}+{d}),(nodes-first_node)*{d});
     const int total_k={group_rows[group]},tiles=(total_k+7)/8,per_split=(tiles+splits-1)/splits;
     const int begin=split*per_split*8,end=min(total_k,begin+per_split*8);
     if(begin>=end) return;
@@ -255,7 +259,7 @@ template<int Products> __global__ void lunatp_uvwconv_bwd_output_shared_fp32(Inp
     union Storage {{ {' '.join(f"typename Gemm{i}::GemmKernel::SharedStorage s{i};" for i in range(len(groups)))} }};
     __shared__ Storage shared;
     const int64_t tiles={output_tiles};
-    const int splits=min(int64_t({MAX_OUTPUT_SPLITS}),max(int64_t(1),({TARGET_OUTPUT_BLOCKS}+tiles-1)/tiles));
+    const int splits=min(int64_t({max_splits}),max(int64_t(1),({target_blocks}+tiles-1)/tiles));
     const int split=blockIdx.z%splits;
     switch(blockIdx.z/splits) {{{chr(10).join(cases)}}}
 }}
@@ -268,9 +272,9 @@ at::Tensor launch_pair(std::vector<at::Tensor> q0,std::vector<at::Tensor> q1,at:
     auto out=at::zeros({{nodes,int64_t({meta['out_dim']})}},w0.options());
     if(nodes==0) return out;
     const int64_t tiles={output_tiles};
-    const int splits=std::min<int64_t>({MAX_OUTPUT_SPLITS},std::max<int64_t>(1,({TARGET_OUTPUT_BLOCKS}+tiles-1)/tiles));
+    const int splits=std::min<int64_t>({max_splits},std::max<int64_t>(1,({target_blocks}+tiles-1)/tiles));
     auto stream=at::cuda::getCurrentCUDAStream();
-    lunatp_uvwconv_bwd_output_shared_fp32<2><<<dim3({max((key[1]+63)//64 for key,_ in groups)},(nodes*{max(key[2] for key,_ in groups)}+63)/64,{len(groups)}*splits),128,0,stream>>>(inputs,out.data_ptr<float>(),nodes);
+    lunatp_uvwconv_bwd_output_shared_fp32<2><<<dim3({max((key[1]+tile_n-1)//tile_n for key,_ in groups)},(nodes*{max(key[2] for key,_ in groups)}+{tile_m-1})/{tile_m},{len(groups)}*splits),128,0,stream>>>(inputs,out.data_ptr<float>(),nodes);
     C10_CUDA_KERNEL_LAUNCH_CHECK();return out;
 }}
 void accumulate(std::vector<at::Tensor> q,at::Tensor weight,at::Tensor out) {{
@@ -281,14 +285,28 @@ void accumulate(std::vector<at::Tensor> q,at::Tensor weight,at::Tensor out) {{
     for(int i=0;i<{len(groups)};++i) inputs.q[0][i]=q[i].data_ptr<float>();
     inputs.w[0]=weight.data_ptr<float>();
     const int64_t tiles={output_tiles};
-    const int splits=std::min<int64_t>({MAX_OUTPUT_SPLITS},std::max<int64_t>(1,({TARGET_OUTPUT_BLOCKS}+tiles-1)/tiles));
+    const int splits=std::min<int64_t>({max_splits},std::max<int64_t>(1,({target_blocks}+tiles-1)/tiles));
     auto stream=at::cuda::getCurrentCUDAStream();
-    lunatp_uvwconv_bwd_output_shared_fp32<1><<<dim3({max((key[1]+63)//64 for key,_ in groups)},(nodes*{max(key[2] for key,_ in groups)}+63)/64,{len(groups)}*splits),128,0,stream>>>(inputs,out.data_ptr<float>(),nodes);
+    lunatp_uvwconv_bwd_output_shared_fp32<1><<<dim3({max((key[1]+tile_n-1)//tile_n for key,_ in groups)},(nodes*{max(key[2] for key,_ in groups)}+{tile_m-1})/{tile_m},{len(groups)}*splits),128,0,stream>>>(inputs,out.data_ptr<float>(),nodes);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }}
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {{m.def("launch_pair",&launch_pair);m.def("accumulate",&accumulate);}}
 '''
     return cuda_source_for_dtype(source, meta.get("dtype", torch.float32))
+
+
+def load_output_contraction(op, kernels):
+    output = kernels.output_contraction
+    if output is None:
+        output = load_cuda_extension(
+            f"lunatp_uvwconv_bwd_output_shared_{op.dtype_tag}",
+            make_uvw_conv_output_cutlass_source(kernels.meta),
+            arch=kernels.arch,
+            use_fast_math=False,
+            index_bits=op.index_bits,
+        )
+        kernels.output_contraction = output
+    return output
 
 
 def run(
@@ -304,23 +322,12 @@ def run(
     graph,
     needs=None,
 ):
-    set_arch(op, x.get_device())
     num_nodes = graph.num_nodes
     if op.weight_mode == "shared":
-        if op.node_contraction is None:
-            load_node_contraction(op)
-        if op.weight_contraction is None:
-            load_weight_contraction(op)
-        if op.output_contraction is None:
-            op.output_contraction = load_cuda_extension(
-                f"lunatp_uvwconv_bwd_output_shared_{op.dtype_tag}",
-                make_uvw_conv_output_cutlass_source(
-                    op.meta
-                ),
-                arch=op.arch,
-                use_fast_math=False,
-                index_bits=op.index_bits,
-            )
+        kernels = get_device_kernels(op, x.device)
+        node = load_node_contraction(op, kernels)
+        weight_kernels = load_weight_contraction(op, kernels)
+        output = load_output_contraction(op, kernels)
 
         current_stream = torch.cuda.current_stream(x.device)
         contract_stream = auxiliary_streams(
@@ -330,7 +337,7 @@ def run(
         # Both consumers share the same CG pair and stream. Their temporary
         # tensors can be released in stream order, without cross-stream holds.
         with torch.cuda.stream(contract_stream):
-            q1 = op.precontract_q_pair(
+            q1 = weight_kernels.precontract_q_pair(
                 rx,
                 edge_attr,
                 x,
@@ -340,7 +347,7 @@ def run(
                 graph.dst_rowptr,
                 num_nodes,
             )
-            q0 = op.precontract_q(
+            q0 = weight_kernels.precontract_q(
                 x,
                 edge_attr,
                 graph.src,
@@ -348,15 +355,15 @@ def run(
                 graph.dst_rowptr,
                 num_nodes,
             )
-            grad_weight = op.weight_reduce.launch(q1, grad_out)
-            grad_grad_out = op.output_contraction.launch_pair(
+            grad_weight = weight_kernels.reduce.launch(q1, grad_out)
+            grad_grad_out = output.launch_pair(
                 q1, q0, weight, rw, num_nodes
             )
             del q0, q1
 
-        z_w = op.precontract_z(weight, grad_out, num_nodes)
-        z_rw = op.precontract_z(rw, grad_out, num_nodes)
-        grad_x, grad_edge = op.pair_from_z(
+        z_w = node.precontract_z(weight, grad_out, num_nodes)
+        z_rw = node.precontract_z(rw, grad_out, num_nodes)
+        grad_x, grad_edge = node.pair_from_z(
             ry,
             z_w,
             edge_attr,

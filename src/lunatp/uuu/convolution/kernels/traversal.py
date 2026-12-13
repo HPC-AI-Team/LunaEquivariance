@@ -4,8 +4,8 @@ from __future__ import annotations
 import textwrap
 from collections import defaultdict
 import torch
-from .....utils.extension import load_tp_extension
-from ....utils.runtime import get_overlap_state
+from .....utils.extension import get_device_properties, load_tp_extension
+from ....utils.runtime import get_max_block_threads, get_overlap_state
 from ....utils.layout import group_forward_paths
 from .forward import make_forward_node_planes, make_grouped_forward_partition
 from .backward import (
@@ -32,7 +32,7 @@ from .utils import (
     NEIGHBOR_EDGES_PER_NODE,
     NODE_TILES_PER_SM_LIMIT,
     PARTIAL_NODE_TILES_PER_SM_LIMIT,
-    SHARED_MEMORY_BYTES,
+    LaunchLimits,
     SOURCE_BUCKET_STREAMS,
     TENSOR_BINDING,
     SOURCE_BUNDLE_WIDTH_LIMIT,
@@ -42,16 +42,36 @@ from ...tensor_product.kernels.utils import find_root
 from . import backward as backward_cuda
 
 
+def make_grid_launch(condition, grid, kernel, threads, arguments):
+    def launch(stream="stream"):
+        return [
+            f"if ({condition}) {{",
+            f"    dim3 grid({grid});",
+            f"    {kernel}<<<grid, {threads}, 0, {stream}>>>({arguments});",
+            "}",
+        ]
+
+    return launch
+
+
 def make_uuu_conv_source(
     op,
     order,
     *,
+    limits,
+    base_source_workers,
     with_env=False,
     with_l0=False,
     need_grad_env=False,
     outputs=None,
     node_edge_workers=None,
+    source_worker_budget=None,
+    forward_workers=2,
+    prefer_edge_tiles=False,
+    wide_source_workers=None,
+    parallel_destination=False,
     edge_partials=False,
+    locality_warp_threshold=0,
 ):
     """Generate fused source, edge and destination traversals for one phase."""
 
@@ -138,22 +158,55 @@ def make_uuu_conv_source(
         and not edge_partials
         and all(left[1] <= right[0] for left, right in zip(slices, slices[1:]))
     )
+    # Pack short output slices into underfilled channel tiles. Full warps
+    # already have independent receiver work and benefit from separate owners.
+    output_slices = sorted(
+        (offset, offset + dimension * channels)
+        for (offset, dimension, channels), _ in g_groups
+    )
+    disjoint_outputs = all(
+        left[1] <= right[0] for left, right in zip(output_slices, output_slices[1:])
+    )
+    terms = sum(len(spec["terms"]) for spec in op.generated_specs)
+    pack_outputs = (
+        (scalar == "float" or order == 0)
+        and op.max_channels < 32
+        and (
+            (order >= 2 and source_worker_budget is not None)
+            or (order == 0 and not grouped_forward and destination_workers > 1)
+        )
+        and not edge_partials and not with_env and not with_l0
+        and set(outputs) == set(output_roles(order))
+        and len(g_groups) > 1
+        and len({key[2] for key, _ in g_groups}) == 1
+        and sum(key[1] for key, _ in g_groups) <= (8 if scalar == "double" else 16)
+        and terms <= 96
+        and disjoint_outputs
+    )
+    bounded_receiver_tile = (
+        order >= 2 and not op.split_groups
+        and not edge_partials and not with_env and not with_l0
+        and len(g_groups) >= 4
+        and ((order == 2 and scalar == "float") or terms > 96)
+        and disjoint_outputs
+        and len(group_paths(op.generated_specs, "y")) < len(g_groups)
+    )
     packed_g = (
         order >= 2
         and (not edge_partials or node_destination)
         and not need_grad_env
-        and op.split_groups
+        and (op.split_groups or bounded_receiver_tile)
         and all(len(paths) == 1 for _, paths in g_groups)
     )
     # A single angular output cannot be split by path grouping. Fall back to
-    # independent warp owners when its neighbor reduction exceeds 48 KiB.
+    # independent warp owners when its neighbor reduction exceeds the shared memory limit.
     if (
         packed_g
         and order >= 2
         and scalar == "double"
         and destination_workers > 1
         and any(
-            int(spec["d3"]) * 32 * destination_workers * 8 > SHARED_MEMORY_BYTES
+            int(spec["d3"]) * 32 * destination_workers * 8 > limits.shared_bytes
             for spec in op.generated_specs
         )
     ):
@@ -162,7 +215,11 @@ def make_uuu_conv_source(
     # workspace throughout the CSR traversal, retaining one final output owner.
     shared_g_acc = (
         packed_g
-        and ((order == 3 and scalar == "float") or (order == 2 and scalar == "double"))
+        and not pack_outputs
+        and (
+            (order == 3 and scalar == "float")
+            or (order == 2 and scalar == "double" and op.split_groups)
+        )
         and destination_workers > 1
         and not with_env
         and not with_l0
@@ -171,20 +228,27 @@ def make_uuu_conv_source(
             * 32
             * destination_workers
             * (8 if scalar == "double" else 4)
-            <= SHARED_MEMORY_BYTES
+            <= limits.shared_bytes
             for spec in op.generated_specs
         )
     )
-    if packed_g:
+    if pack_outputs:
+        channels = g_groups[0][0][2]
+        components = sum(key[1] for key, _ in g_groups)
+        paths = [path for _, group in g_groups for path in group]
+        g_groups = [((0, components, channels), paths)]
+    elif packed_g:
         # UVUConv keeps independent destination slices with their shared input
         # group. Bound the live output state before joining their CSR traversal.
         g_groups = []
         limit = 20 if scalar == "double" else 64 if order == 2 else 32
         if shared_g_acc:
-            # Keep static shared storage within CUDA's portable 48 KiB limit.
-            limit = SHARED_MEMORY_BYTES // (
+            limit = limits.shared_bytes // (
                 32 * destination_workers * (8 if scalar == "double" else 4)
             )
+        if bounded_receiver_tile:
+            # Cap output scalars that stay live while reusing the edge slices.
+            limit = min(limit, 20 if scalar == "double" else 32)
         # Edge features are the large shared operand for channel-preserving
         # higher derivatives; keep their paths in the same CSR owner.
         input_axis = (
@@ -298,7 +362,7 @@ def make_uuu_conv_source(
                     if op.source_edge_workers > 1
                     else 0
                 )
-                <= SHARED_MEMORY_BYTES
+                <= limits.shared_bytes
                 for (_, component_width, _), _ in candidates
             ):
                 for key, paths in candidates:
@@ -348,7 +412,7 @@ def make_uuu_conv_source(
                 sum(int(spec["d3"]) for _, spec in paths)
                 * 32
                 * (8 if scalar == "double" else 4)
-                > SHARED_MEMORY_BYTES
+                > limits.shared_bytes
             ):
                 continue
             groups = {
@@ -498,6 +562,25 @@ def make_uuu_conv_source(
         component_width
         for (_, component_width, _), _ in group_paths(op.generated_specs, "y")
     )
+    # A complete source owner can keep both gradient reductions in shared
+    # memory when its register-based edge bundles are too wide.
+    stream_third_order = (
+        order == 3
+        and scalar == "double"
+        and not op.split_groups
+        and not op.fuse_source
+        and not with_env
+        and not with_l0
+        and set(outputs) == set(output_roles(order))
+        and source_components > 12
+        and op.source_edge_width <= SOURCE_EDGE_WIDTH_LIMIT
+        and sum(len(spec["terms"]) for spec in op.generated_specs) <= DESTINATION_GROUP_TERM_LIMIT
+        and source_components
+        * 32
+        * (2 * int(op.source_edge_workers) + 3)
+        * 8
+        <= limits.shared_bytes
+    )
     # Source and edge projections share feature and scalar derivatives. Bound
     # the complete source/edge accumulator state before joining their owners.
     fused_source = (
@@ -505,6 +588,7 @@ def make_uuu_conv_source(
         and (
             (op.fuse_source and source_components <= 9)
             or (order in (1, 2) and source_components + edge_components <= 32)
+            or stream_third_order
         )
         and order > 0
         and any(n in outputs for n in ("x", "rx"))
@@ -523,6 +607,11 @@ def make_uuu_conv_source(
         else ENVELOPE_TRIPLE_SOURCE_WIDTH_LIMIT
         if order == 3 and with_env
         else 0
+    )
+    overlap_destination_components = (
+        bool(destination_bundles) and overlap_candidate
+        and len(destination_paths) == len(op.generated_specs)
+        and (order == 2 or parallel_destination)
     )
     if destination_bundles:
         fused_source = False
@@ -544,7 +633,7 @@ def make_uuu_conv_source(
                 int(op.source_edge_workers),
                 max(
                     1,
-                    SHARED_MEMORY_BYTES
+                    limits.shared_bytes
                     // (width * 32 * (8 if scalar == "double" else 4)),
                 ),
             )
@@ -554,20 +643,15 @@ def make_uuu_conv_source(
                 order=order, source_names=source_names,
             )
             kernels.append(kernel)
-            calls = [
-                "if (num_nodes > 0) {",
-                f"    dim3 grid(Index(num_nodes) * {tiles});",
-                f"    {name}<<<grid, {threads}, 0, stream>>>({destination_arguments});",
-                "}",
-            ]
+            launch = make_grid_launch(
+                "num_nodes > 0", f"Index(num_nodes) * {tiles}",
+                name, threads, destination_arguments,
+            )
+            calls = launch()
             launches += calls
             # Independent complete components reuse the existing joined queues.
-            overlap_components = (
-                order == 2
-                and overlap_candidate
-                and len(destination_paths) == len(op.generated_specs)
-            )
-            if overlap_components:
+            overlap_components = overlap_destination_components
+            if overlap_components and order == 2:
                 for component in destination_bundles:
                     stream_specs = [spec for _, spec in component]
                     stream_x_groups, stream_y_groups = (
@@ -600,7 +684,7 @@ def make_uuu_conv_source(
                         overlap_components = False
                         break
             if overlap_components:
-                source_tasks.append(make_source_task(name, calls, paths, outputs))
+                source_tasks.append(make_source_task(launch, paths, outputs))
             else:
                 destination_launches += calls
     if (
@@ -664,7 +748,7 @@ def make_uuu_conv_source(
                         )
                     )
                     * (8 if scalar == "double" else 4)
-                    <= SHARED_MEMORY_BYTES
+                    <= limits.shared_bytes
                 )
             ]
         if source_bundles:
@@ -786,7 +870,7 @@ def make_uuu_conv_source(
                 )
             )
             * shared_per_component
-            <= SHARED_MEMORY_BYTES
+            <= limits.shared_bytes
             for paths in candidates
         ):
             node_offsets = [None] * len(source_bundles)
@@ -875,8 +959,14 @@ def make_uuu_conv_source(
                 if node_offsets and node_offsets[bundle_id]
                 else None,
                 accumulated_edges=written_edge_groups,
+                source_workers=source_worker_budget if not node_offsets else None,
+                wide_workers=wide_source_workers if fused_source and not node_offsets else None,
+                stream_edge_gradients=stream_third_order and paths is None,
+                locality_warp_threshold=locality_warp_threshold,
+                limits=limits,
+                base_workers=base_source_workers,
                 resident_blocks=(
-                    3
+                    limits.shared_blocks_per_sm
                     if order == 2
                     and scalar == "float"
                     and destination_workers < 4
@@ -909,18 +999,16 @@ def make_uuu_conv_source(
                         ),
                     )
                 )
-            calls = [
-                "if (num_nodes > 0) {",
-                f"    dim3 grid((Index(num_nodes) * {tiles} + {tasks_per_block - 1}) / {tasks_per_block});",
-                f"    {name}<<<grid, {threads}, 0, stream>>>({source_edge_arguments});",
-                "}",
-            ]
-            launches += calls
+            launch = make_grid_launch(
+                "num_nodes > 0",
+                f"(Index(num_nodes) * {tiles} + {tasks_per_block - 1}) / {tasks_per_block}",
+                name, threads, source_edge_arguments,
+            )
+            launches += launch()
             if overlap_candidate:
                 source_tasks.append(
                     make_source_task(
-                        name,
-                        calls,
+                        launch,
                         paths or list(enumerate(op.generated_specs)),
                         outputs,
                         node_offsets[bundle_id] if node_offsets else None,
@@ -1049,11 +1137,11 @@ def make_uuu_conv_source(
             * max(component_width for (_, component_width, _), _ in groups)
             * sum(n in ("x", "rx") for n in wanted)
             * (8 if scalar == "double" else 4)
-            > SHARED_MEMORY_BYTES
+            > limits.shared_bytes
         ):
             workers = 1
-        if workers not in (1, 2, 4, 8):
-            raise ValueError("node_edge_workers must be 1, 2, 4 or 8")
+        if workers not in (1, 2, 4, 8, 16):
+            raise ValueError("node_edge_workers must be 1, 2, 4, 8 or 16")
         tasks_per_block = 4 if workers == 1 else 1
         threads = 128 if workers == 1 else 32 * workers
         maximum_dimension = max(
@@ -1077,7 +1165,7 @@ def make_uuu_conv_source(
             and not with_env
             and not with_l0
             and threads * maximum_dimension * (8 if scalar == "double" else 4)
-            <= SHARED_MEMORY_BYTES
+            <= limits.shared_bytes
         )
         neighbor_reduction = workers > 1 and (traversal == "x" or "g" in wanted)
         total_tiles = sum((channels + 31) // 32 for (_, _, channels), _ in groups)
@@ -1086,14 +1174,31 @@ def make_uuu_conv_source(
             width = (channels + 31) // 32
             shared_stride = dim if op.split_groups else maximum_dimension
             g_components, path_bases = [], {}
-            if packed_g and traversal == "g":
+            if (packed_g or pack_outputs) and traversal == "g":
+                output_bases = {}
                 for path, spec in paths:
-                    path_bases[path] = len(g_components)
-                    g_components.extend(
-                        (int(spec["out_offset"]), int(spec["d3"]), k)
-                        for k in range(int(spec["d3"]))
-                    )
-            case = [f"case {group_id}: {{", "    const int u = channel_base + lane;"]
+                    output = int(spec["out_offset"]), int(spec["d3"])
+                    if output not in output_bases:
+                        output_bases[output] = len(g_components)
+                        g_components.extend((*output, k) for k in range(output[1]))
+                    path_bases[path] = output_bases[output]
+            # Keep full-width channel groups on a fixed warp schedule.
+            # A subwarp pays off when all of the group's tiles are narrow.
+            narrow_tail = (
+                traversal == "g" and neighbor_reduction and not shared_g
+                and (scalar == "float" or order == 0) and not with_env and not with_l0
+                and not edge_centered and 0 < channels <= 16
+            )
+            case = [f"case {group_id}: {{"]
+            if narrow_tail:
+                shift = (channels - 1).bit_length()
+                case += [
+                    f"    constexpr int channel_shift = {shift};",
+                    "    constexpr int channel_lanes = 1 << channel_shift;",
+                    "    const int u = channel_base + (lane & (channel_lanes - 1));",
+                ]
+            else:
+                case.append("    const int u = channel_base + lane;")
             if not edge_env and not neighbor_reduction:
                 case.append(f"    if (u >= {channels}) break;")
             accum_roles = [
@@ -1146,6 +1251,9 @@ def make_uuu_conv_source(
                     " + neighbor_worker" if workers > 1 else ""
                 )
                 edge_step = f"edge += {workers}" if workers > 1 else "++edge"
+                if narrow_tail:
+                    edge_begin = "dst_rowptr[node] + (threadIdx.x >> channel_shift)"
+                    edge_step = f"edge += {threads} >> channel_shift"
                 case.append(
                     r"""    const int d = node;
     for (Index edge = {edge_begin}; edge < dst_rowptr[node + 1]; {edge_step}) {{
@@ -1371,6 +1479,13 @@ def make_uuu_conv_source(
                 for role_index, n in enumerate(accum_roles):
                     for v in range(dim):
                         if not shared_g:
+                            if narrow_tail:
+                                accumulator = f"acc_{n}_{v}"
+                                case += [
+                                    "    #pragma unroll",
+                                    "    for (int delta = 16; delta >= channel_lanes; delta >>= 1)",
+                                    f"        {accumulator} += __shfl_down_sync(0xffffffff, {accumulator}, delta);",
+                                ]
                             case.append(
                                 f"    neighbor_sums[({role_index * threads} + threadIdx.x) * {shared_stride} + {v}] = acc_{n}_{v};"
                             )
@@ -1387,7 +1502,8 @@ def make_uuu_conv_source(
                     row = "item"
                 guard = f"if (u < {channels}) " if edge_env else ""
                 if neighbor_reduction:
-                    case.append(f"    if (neighbor_worker == 0 && u < {channels}) {{")
+                    lane_guard = " && lane < channel_lanes" if narrow_tail else ""
+                    case.append(f"    if (neighbor_worker == 0 && u < {channels}{lane_guard}) {{")
                     for v in range(dim):
                         output_offset, output_dim, output_component = (
                             g_components[v]
@@ -1543,10 +1659,15 @@ def make_uuu_conv_source(
             min_blocks = (
                 2 if scalar == "double" or (order >= 2 and op.split_groups) else 4
             )
+            if (
+                traversal == "g" and order == 3 and scalar == "float"
+                and packed_g and not edge_partials and not shared_g and live_dimension > 24
+            ):
+                min_blocks = min(min_blocks, limits.shared_blocks_per_sm)
             kernels.append(
                 backward_cuda.CHANNEL_CSR_KERNEL.format(
                     threads=threads,
-                    min_blocks=min_blocks,
+                    min_blocks=min(min_blocks, 1024 // threads),
                     kernel_name=kernel_name,
                     parameters=parameters,
                     nulls=textwrap.indent(nulls, '    '),
@@ -1558,12 +1679,11 @@ def make_uuu_conv_source(
                 )
             )
             count = f"{rows} * {width}"
-            calls = [
-                f"if ({rows} > 0) {{",
-                f"    dim3 grid(({count} + {tasks_per_block - 1}) / {tasks_per_block});",
-                f"    {kernel_name}<<<grid, {threads}, 0, stream>>>({arguments});",
-                "}",
-            ]
+            launch = make_grid_launch(
+                f"{rows} > 0", f"({count} + {tasks_per_block - 1}) / {tasks_per_block}",
+                kernel_name, threads, arguments,
+            )
+            calls = launch()
             launches += calls
             if overlap_candidate:
                 if traversal == "g":
@@ -1574,8 +1694,7 @@ def make_uuu_conv_source(
                     )
                     paths = [item for _, owner_paths in owners for item in owner_paths]
                     task = make_source_task(
-                        kernel_name,
-                        calls,
+                        launch,
                         paths,
                         wanted,
                         scalar_paths=source_scalar_paths,
@@ -1599,19 +1718,20 @@ def make_uuu_conv_source(
                 kernel_suffix=f"_nodepart{part}",
                 node_offsets={key: start},
                 node_stride=source_node_span,
+                limits=limits,
+                base_workers=base_source_workers,
                 source_names=source_names,
             )
             kernels.append(kernel)
-            calls = [
-                "if (num_nodes > 0) {",
-                f"    dim3 grid((Index(num_nodes) * {tiles} + {tasks_per_block - 1}) / {tasks_per_block});",
-                f"    {name}<<<grid, {threads}, 0, stream>>>({arguments});",
-                "}",
-            ]
-            source_launches += calls
+            launch = make_grid_launch(
+                "num_nodes > 0",
+                f"(Index(num_nodes) * {tiles} + {tasks_per_block - 1}) / {tasks_per_block}",
+                name, threads, arguments,
+            )
+            source_launches += launch()
             if overlap_candidate:
                 partial_tasks.append(
-                    make_source_task(name, calls, paths, ("x", "rx"), {key: start})
+                    make_source_task(launch, paths, ("x", "rx"), {key: start})
                 )
         launches[:0] = source_launches
         source_tasks[:0] = partial_tasks
@@ -1679,6 +1799,25 @@ def make_uuu_conv_source(
                 else "x"
             )
             forward_by_axis[forward_owner].append((forward_path, forward_spec))
+        prefetch_edges = False
+        if prefer_edge_tiles and not op.split_groups and not forward_reused_widths:
+            def forward_tile_cost(axis, capacity):
+                tiled = group_forward_paths(op.generated_specs, axis=axis, live_output_cap=capacity)
+                tasks = sum((key[-1] + 31) // 32 for key, _ in tiled)
+                loads = sum(
+                    sum(width * channels for _, width, channels in {
+                        (spec["y_offset"], int(spec["d2"]), int(spec["channels"]))
+                        for _, spec in paths
+                    })
+                    for _, paths in tiled
+                )
+                return tasks, loads
+
+            source_tiles, source_loads = forward_tile_cost("x", forward_x_cap)
+            edge_tiles, edge_loads = forward_tile_cost("y", 24 if scalar == "double" else 32)
+            if edge_tiles <= source_tiles and 5 * edge_loads <= 4 * source_loads:
+                forward_by_axis = {"x": [], "y": list(enumerate(op.generated_specs))}
+                prefetch_edges = True
         forward_batches = []
         for forward_axis, forward_selected in forward_by_axis.items():
             if not forward_selected:
@@ -1806,10 +1945,13 @@ def make_uuu_conv_source(
                 forward_subset,
                 forward_suffix,
                 emit_path_contractions=emit_path_contractions,
+                shared_limit=limits.shared_bytes,
                 with_env=with_env,
                 group_axis=forward_axis,
                 packed_x=forward_use_node_planes,
                 share_basis=forward_share_basis,
+                neighbor_workers=forward_workers,
+                prefetch_edges=prefetch_edges,
             )
             forward_kernels.append(forward_kernel)
             forward_launches.extend(forward_calls)
@@ -1860,7 +2002,7 @@ def make_uuu_conv_source(
         components = defaultdict(list)
         for index in range(len(source_tasks)):
             components[find_root(roots, index)].append(index)
-        if len(components) >= (5 if order == 3 else 3):
+        if len(components) >= (5 if order == 3 and not overlap_destination_components else 3):
             buckets, costs = [[], []], [0, 0]
             component_costs = {
                 tuple(indices): sum(source_tasks[i]["cost"] for i in indices)
@@ -1878,6 +2020,13 @@ def make_uuu_conv_source(
             if not all(buckets):
                 buckets = []
 
+    if (
+        not buckets and overlap_candidate and order >= 2
+        and source_worker_budget is not None and not edge_partials
+        and destination_launches and source_tasks
+    ):
+        buckets = [list(range(len(source_tasks)))]
+
     stream_state, state_parameter, stream_binding = "", "", ""
     launch_body = "\n".join(launches)
     if buckets:
@@ -1885,26 +2034,26 @@ def make_uuu_conv_source(
         state_parameter = "SourceBucketStreams& state, "
         stream_binding = r"""pybind11::class_<SourceBucketStreams>(module, "_Streams", pybind11::module_local())
     .def(pybind11::init<int, const std::vector<int64_t> &>());
-module.attr("_Streams").attr("stream_count") = 2;
 module.attr("_Streams").attr("stream_priority") = 0;
 """
+        stream_binding += f'module.attr("_Streams").attr("stream_count") = {len(buckets)};'
         body = ["C10_CUDA_CHECK(cudaEventRecord(state.start, stream));"]
-        for bucket in range(2):
+        for bucket in range(len(buckets)):
             body += [
                 f"auto source_stream{bucket} = state.streams[{bucket}].stream();",
                 f"C10_CUDA_CHECK(cudaStreamWaitEvent(source_stream{bucket}, state.start, 0));",
             ]
+        if len(buckets) == 1:
+            body += destination_launches
         for bucket, indices in enumerate(buckets):
             for index in indices:
-                body += [
-                    line.replace(", 0, stream>>>", f", 0, source_stream{bucket}>>>")
-                    for line in source_tasks[index]["calls"]
-                ]
+                body += source_tasks[index]["launch"](f"source_stream{bucket}")
             body.append(
                 f"C10_CUDA_CHECK(cudaEventRecord(state.done[{bucket}], source_stream{bucket}));"
             )
-        body += destination_launches
-        for bucket in range(2):
+        if len(buckets) > 1:
+            body += destination_launches
+        for bucket in range(len(buckets)):
             body.append(
                 f"C10_CUDA_CHECK(cudaStreamWaitEvent(stream, state.done[{bucket}], 0));"
             )
@@ -1976,16 +2125,88 @@ def run(
         else op.output_group_terms >= EDGE_PARTIAL_TERM_LIMIT
     )
     node_workers = op.node_edge_workers
+    # Short first-order programs amortize two neighboring-edge workers.
+    base_source_workers = 2 if order == 1 and op.source_edge_width <= 32 else int(op.source_edge_workers)
+    source_workers = wide_source_workers = None
+    forward_workers = 2
+    prefer_edge_tiles = False
+    parallel_destination = False
+    locality_warp_threshold = 0
     fuse_double_bwd_source_edge = (
         order == 2 and op.source_edge_width <= SOURCE_EDGE_WIDTH_LIMIT
     )
     if fuse_double_bwd_source_edge:
         edge_partials = False
+    schedule = op._device_schedules.get(x.device)
+    if schedule is None:
+        properties = get_device_properties(x.device)
+        block_threads = get_max_block_threads(x.get_device(), properties)
+        shared_limit = properties.shared_memory_per_block
+        limits = LaunchLimits(
+            block_threads, shared_limit,
+            max(1, properties.shared_memory_per_multiprocessor // shared_limit),
+        )
+        resident_threads = min(block_threads, properties.max_threads_per_multi_processor)
+        schedule = (
+            properties.multi_processor_count, properties.warp_size,
+            resident_threads // properties.warp_size, getattr(properties, "L2_cache_size", 0),
+            limits,
+        )
+        op._device_schedules[x.device] = schedule
+    sm_count, warp_size, resident_warps, cache_bytes, limits = schedule
     if x.shape[0]:
-        sm_count = op._device_sm_counts.get(x.device)
-        if sm_count is None:
-            sm_count = torch.cuda.get_device_properties(x.device).multi_processor_count
-            op._device_sm_counts[x.device] = sm_count
+        average_degree = y.shape[0] // x.shape[0]
+        channel_tiles = (op.max_channels + warp_size - 1) // warp_size
+        # Assign at least two neighbors to each warp. Once the node and channel
+        # tiles provide enough warps per SM, prefer the smaller CTA.
+        node_tiles = x.shape[0] * channel_tiles
+        # Third order retains two node-gradient families in every lane.
+        warps_per_sm = max(1, resident_warps // (1 + int(order == 3)))
+        useful_workers = max(1, min(average_degree // 2, warps_per_sm * sm_count // node_tiles))
+        worker_budget = 1 << (useful_workers.bit_length() - 1)
+        plain = not with_env and not with_l0
+        fp32 = op.compute_dtype == torch.float32
+        short_program = fp32 and plain
+        if order == 0 and plain:
+            element_bytes = 4 if fp32 else 8
+            prefer_edge_tiles = 0 < cache_bytes < element_bytes * y.shape[0] * op.in2_dim
+        if order in (1, 2) and short_program:
+            if 0 < cache_bytes < order * 4 * x.shape[0] * op.out_dim:
+                # Keep degree order until the source owner covers two waves.
+                row_warps = (2 * warps_per_sm * sm_count - 1) // x.shape[0]
+                locality_warp_threshold = 1 << row_warps.bit_length()
+        # Small grids with longer rows can divide neighbor work among more warps.
+        if (
+            order == 0 and short_program and average_degree >= 24
+            and 12 * node_tiles <= min(48, average_degree) * sm_count
+        ):
+            forward_workers = 4
+        # A graph-wide component needs enough CSR work to amortize joining
+        # the existing launch queues.
+        parallel_destination = (
+            order == 3 and short_program and not edge_partials
+            and op.in2_dim > 4 * op.in1_dim
+            and x.shape[0] >= sm_count and average_degree >= 16
+        )
+        # A complete source owner has enough consecutive edges and channel
+        # tiles to use an eight-warp CTA without overpacking short rows.
+        if (
+            order == 3 and short_program and op.fuse_source and not edge_partials
+            and average_degree >= 2 * op.source_edge_workers * NEIGHBOR_EDGES_PER_NODE
+            and op.source_edge_width <= 32 and node_tiles >= 16 * sm_count
+        ):
+            wide_source_workers = 8
+        source_words = op.source_edge_width * (1 if fp32 else 2)
+        source_word_limits = (SOURCE_EDGE_WIDTH_LIMIT, 24, 12 if fp32 else 16)
+        if (
+            order > 0 and plain and not edge_partials
+            and worker_budget > base_source_workers
+            and source_words <= source_word_limits[order - 1]
+        ):
+            worker_cap = 16 if source_words <= 12 else 8
+            if op.max_channels <= 16:
+                worker_cap = min(worker_cap, 8)
+            source_workers = min(worker_budget, worker_cap)
         small_grid = (
             x.shape[0] * max(op.forward_group_tiles)
             <= NODE_TILES_PER_SM_LIMIT * sm_count
@@ -2001,11 +2222,15 @@ def run(
         # Large node grids already fill SMs without edge-sized workspaces.
         if op.split_groups:
             edge_partials = edge_partials and small_grid
-        # Short FP64 forward programs do not amortize the shared neighbor sum.
-        # Higher derivatives reuse enough work to benefit from parallel edges.
+        # Short forward programs can use more neighbor warps when the node
+        # grid is small and the angular state fits in registers.
+        compact_forward = (
+            order == 0 and plain
+            and op.source_edge_width <= 12
+            and node_tiles <= 8 * sm_count and worker_budget >= 4
+        )
         neighbor_work = (
-            order >= 2
-            or op.compute_dtype == torch.float32
+            order >= 2 or compact_forward or fp32
             or op.output_group_terms >= EDGE_PARTIAL_TERM_LIMIT
         )
         large_forward = order == 0 and op.output_group_terms > op.forward_group_limit
@@ -2016,6 +2241,11 @@ def run(
             and (small_grid or large_forward or fuse_double_bwd_source_edge)
         ):
             node_workers = 4
+            if (
+                order == 0 and (short_program or compact_forward) and worker_budget >= 8
+                and op.source_edge_width <= 12
+            ):
+                node_workers = min(worker_budget, 8 if op.max_channels <= 16 else 16)
     if (
         order == 2
         and node_workers == 1
@@ -2040,9 +2270,16 @@ def run(
         need_grad_env,
         node_workers,
         op.source_edge_workers,
+        source_workers,
+        forward_workers,
+        prefer_edge_tiles,
+        wide_source_workers,
+        parallel_destination,
         op.fuse_source,
         op.split_groups,
         edge_partials,
+        locality_warp_threshold,
+        limits,
         None if outputs is None else tuple(outputs),
     )
     cached = op.kernels.get(key)
@@ -2055,7 +2292,15 @@ def run(
             need_grad_env=need_grad_env,
             outputs=outputs,
             node_edge_workers=node_workers,
+            source_worker_budget=source_workers,
+            forward_workers=forward_workers,
+            prefer_edge_tiles=prefer_edge_tiles,
+            wide_source_workers=wide_source_workers,
+            parallel_destination=parallel_destination,
             edge_partials=edge_partials,
+            locality_warp_threshold=locality_warp_threshold,
+            limits=limits,
+            base_source_workers=base_source_workers,
         )
         phase = ("fwd", "bwd", "double_bwd", "triple_bwd")[order]
         dtype_name = "fp64" if op.compute_dtype == torch.float64 else "fp32"

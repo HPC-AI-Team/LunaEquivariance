@@ -2,12 +2,22 @@
 
 from collections.abc import Mapping
 from textwrap import indent
+
 import torch
+
 from ....utils.cg import weight_channel_offset
 from ....utils.layout import build_signed_ij_classes
 from .....utils.precision import cuda_source_for_dtype, float_literal
 from ....utils.runtime import DERIVATIVE_STREAM_SOURCE
-from .utils import make_grid_source, get_uvu_launch_config
+from .utils import (
+    emit_grouped_y_sum,
+    get_uvu_launch_config,
+    grouped_g_slots,
+    subwarp_channels,
+    make_grid_source,
+    tile_uvu_y_paths,
+    use_warp_y_reduce,
+)
 from .backward import (
     use_uvu_dx_dy_dw_fusion,
     make_uvu_dx_dy_dw_source,
@@ -79,12 +89,17 @@ def make_uvu_double_backward_source(
     # Group long path lists to reduce repeated edge-gradient atomics.
     use_grouped_y = len(specs) >= 32
     use_y_block_reduce = len(channel_set) == 1 or max_channels <= 128
-    use_y_warp_partial = weight_mode == "external" and channel_set == {128}
     enable_shared_weight_reduce = weight_mode == "shared" and (
         (len(channel_set) > 1 and max_channels > 128)
         or (len(channel_set) == 1 and (max_channels <= 64 or max_channels >= 512))
     )
     x_channel_tile, x_threads, x_min_blocks = get_uvu_launch_config(max_channels)
+    x_rows = 1
+    if max_channels <= 32:
+        x_channel_tile = subwarp_channels(max_channels)
+        x_rows = 32 // x_channel_tile
+        x_min_blocks = x_threads * x_min_blocks // 32
+        x_threads = 32
     if len(channel_set) == 1 and 256 < max_channels <= 512:
         spec_channel_tile, spec_threads, spec_min_blocks = 128, 128, 4
     elif enable_shared_weight_reduce:
@@ -95,14 +110,18 @@ def make_uvu_double_backward_source(
         spec_channel_tile, spec_threads, spec_min_blocks = get_uvu_launch_config(
             max_channels
         )
-    # A grouped edge reduction cannot use more than 1024 threads.
-    wide_channels = max_channels > 1024
+    use_y_warp_partial = use_warp_y_reduce(meta, channel_set, spec_channel_tile, spec_threads)
+    packed_lanes = subwarp_channels(max_channels)
+    packed_rows = 32 // packed_lanes
+    wide_channels = max_channels > meta["max_block_threads"]
     group_threads = spec_threads if wide_channels else (max_channels + 31) // 32 * 32
     group_u = (
         "blockIdx.z * GEN_SPEC_CHANNEL_TILE + threadIdx.x"
         if wide_channels
         else "threadIdx.x"
     )
+    if packed_rows > 1:
+        group_u = f"threadIdx.x % {packed_lanes}"
     group_tiles = (
         ", static_cast<unsigned int>((GEN_MAX_CHANNELS + GEN_SPEC_CHANNEL_TILE - 1)"
         " / GEN_SPEC_CHANNEL_TILE)"
@@ -323,13 +342,15 @@ def make_uvu_double_backward_source(
             lines.append("}")
             cases.append("\n".join(lines))
 
-    y_groups: dict[tuple[int, int], list[dict[str, object]]] = {}
-    if use_grouped_y:
-        for spec in specs:
-            key = (spec["y_offset"], spec["d2"])
-            y_groups.setdefault(key, []).append(spec)
-    y_group_items = sorted(y_groups.items(), key=lambda item: item[0][0])
+    word_width = 2 if meta.get("dtype") is torch.float64 else 1
+    y_group_items, split_y = (
+        tile_uvu_y_paths(specs, 1536 // (2 * word_width))
+        if use_grouped_y else ([], False)
+    )
+    if split_y:
+        edge_allocation = "torch::zeros_like(y)"
     y_group_cases = []
+    max_slots = 0
     for group_idx, ((y_offset, d2), group_specs) in enumerate(y_group_items):
         lines = [f"case {group_idx}: {{"]
         lines.append("    const int64_t item_x = int64_t(n) * GEN_IN1_DIM;")
@@ -345,6 +366,16 @@ def make_uvu_double_backward_source(
                     j=j, y_offset_j=y_offset + j
                 ).split("\n")
             )
+        slots = grouped_g_slots(group_specs)
+        size_bytes = 8 if meta.get("dtype") is torch.float64 else 4
+        if group_threads * size_bytes * len(slots) > meta["shared_budget"]:
+            slots = {}
+        max_slots = max(max_slots, len(slots))
+        if slots:
+            lines += [
+                "#pragma unroll 1",
+                f"    for (int i=0; i<{len(slots)}; ++i) g_partial[i][threadIdx.x] = 0.f;",
+            ]
         for spec in group_specs:
             channels = spec["channels"]
             d1 = spec["d1"]
@@ -358,6 +389,9 @@ def make_uvu_double_backward_source(
             unique_k = sorted({t[2] for t in terms})
             lines.append("    {")
             lines.append(f"        const bool active = u < {channels};")
+            skip_inactive_warps = channels <= group_threads - 32
+            if skip_inactive_warps:
+                lines.append("        if (active) {")
             for i in unique_i:
                 lines.extend(
                     f"        const float xv{i} = active ? __ldg(x + item_x + {x_offset} + u * {d1} + {i}) : 0.0f;\n        const float rxv{i} = active ? __ldg(rx + item_x + {x_offset} + u * {d1} + {i}) : 0.0f;".split(
@@ -377,51 +411,31 @@ def make_uvu_double_backward_source(
             )
             if need_grad_weight and weight_mode != "shared":
                 lines.append("        float gw = 0.0f;")
-            if meta.get("dtype") is torch.float64:
-                for i_idx, j_idx, k_idx, coeff in terms:
-                    i = i_idx
-                    j = j_idx
-                    k = k_idx
-                    c = float_literal(coeff)
-                    lines.extend(
-                        r"""        const float cgo_{i}_{j}_{k} = {c} * gov{k};
-        gy{j} = fmaf(cgo_{i}_{j}_{k}, ww * rxv{i} + xv{i} * rwv, gy{j});
-        const float xry_{i}_{j}_{k} = yv{j} * rxv{i} + xv{i} * ryv{j};""".format(i=i, j=j, k=k, c=c).split("\n")
-                    )
-                    if need_grad_weight and weight_mode != "shared":
-                        lines.append(
-                            f"        gw = fmaf(cgo_{i}_{j}_{k}, xry_{i}_{j}_{k}, gw);"
-                        )
-                    lines.append(
-                        f"        gg{k} = fmaf({c}, ww * xry_{i}_{j}_{k} + xv{i} * yv{j} * rwv, gg{k});"
-                    )
-            else:
-                lines.extend(make_uvu_double_terms(spec, need_weight=need_grad_weight and weight_mode != "shared"))
-            lines.append("        if (active) {")
+            lines.extend(make_uvu_double_terms(spec, need_weight=need_grad_weight and weight_mode != "shared"))
+            if not skip_inactive_warps:
+                lines.append("        if (active) {")
             if need_grad_weight and weight_mode != "shared":
                 lines.append(
                     f"            gw_out[item_w + {weight_offset} + {weight_u}] = gw;"
                 )
             for k in unique_k:
-                lines.append(
-                    f"            atomicAdd(gg_out + item_go + {out_offset} + u * {d3} + {k}, gg{k});"
-                    if spec["accumulate_output"]
-                    else f"            gg_out[item_go + {out_offset} + u * {d3} + {k}] = gg{k};"
-                )
+                slot = slots.get((out_offset, d3, channels, k))
+                if slot is not None:
+                    lines.append(f"            g_partial[{slot}][threadIdx.x] += gg{k};")
+                elif spec["accumulate_output"]:
+                    lines.append(f"            atomicAdd(gg_out + item_go + {out_offset} + u * {d3} + {k}, gg{k});")
+                else:
+                    lines.append(f"            gg_out[item_go + {out_offset} + u * {d3} + {k}] = gg{k};")
             lines.append("        }")
             lines.append("    }")
-        for j in range(d2):
-            lines.extend(
-                f"    const float gy_sum{j} = block_reduce_sum(gy{j});\n    if (threadIdx.x == 0) {{".split(
-                    "\n"
-                )
-            )
+        for (out_offset, d3, channels, k), slot in slots.items():
             lines.append(
-                f"        atomicAdd(gy_out + item_y + {y_offset + j}, gy_sum{j});"
-                if wide_channels
-                else f"        gy_out[item_y + {y_offset + j}] = gy_sum{j};"
+                f"    if (u < {channels}) atomicAdd(gg_out + item_go + {out_offset} + u * {d3} + {k}, "
+                f"g_partial[{slot}][threadIdx.x]);"
             )
-            lines.append("    }")
+        lines.extend(emit_grouped_y_sum(
+            y_offset, d2, ('gy',), packed_lanes, group_threads, wide_channels or split_y
+        ))
         lines.append("    break;")
         lines.append("}")
         y_group_cases.append("\n".join(lines))
@@ -439,11 +453,13 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_double_bwd_grouped
     float *__restrict__ gw_out,
     float *__restrict__ gg_out,
     int64_t num_items) {{
-    const Index n = blockIdx.x;
+    const Index n = Index(blockIdx.x) * {packed_rows} + threadIdx.x / {row_threads};
     const int group = blockIdx.y;
     const int u = {group_u};
     if (n >= num_items)
         return;
+    __shared__ float y_partial[{partial_columns}][{num_warps}];
+    __shared__ float g_partial[{g_slots}][{group_threads}];
     switch (group) {{
 {y_group_cases}
         default:
@@ -453,6 +469,11 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_double_bwd_grouped
 """.format(
             group_threads=group_threads,
             group_u=group_u,
+            packed_rows=packed_rows,
+            row_threads=group_threads // packed_rows,
+            partial_columns=1 * max((d for (_, d), _ in y_group_items), default=1),
+            num_warps=group_threads // 32,
+            g_slots=max(1, max_slots),
             y_group_cases=indent("\n".join(y_group_cases), "        "),
         )
         if use_grouped_y
@@ -474,7 +495,7 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_double_bwd_grouped
         r"""
         auto gw_work = {gw_work_allocation};
         const dim3 group_block({group_threads});
-        const dim3 group_grid(static_cast<unsigned int>(x.size(0)), {y_group_items_count}{group_tiles});
+        const dim3 group_grid(static_cast<unsigned int>((x.size(0) + {packed_rows} - 1) / {packed_rows}), {y_group_items_count}{group_tiles});
         lunatp_uvu_double_bwd_grouped_y_fp32<<<group_grid, group_block, 0, stream>>>(
             x.data_ptr<float>(),
             y.data_ptr<float>(),
@@ -491,6 +512,7 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_double_bwd_grouped
             gw_work_allocation=gw_work_allocation,
             group_threads=group_threads,
             y_group_items_count=len(y_group_items),
+            packed_rows=packed_rows,
             group_tiles=group_tiles,
             gw_work_pointer=gw_work_pointer,
             group_weight_reduction=group_weight_reduction,
@@ -501,7 +523,12 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_double_bwd_grouped
 
     shared_ygg_cases = []
     shared_w_partial_cases = []
-    for spec_idx, spec in enumerate(specs):
+    shared_specs = (
+        specs
+        if weight_mode == "shared" and (enable_shared_weight_reduce or use_grouped_y)
+        else ()
+    )
+    for spec_idx, spec in enumerate(shared_specs):
         channels = spec["channels"]
         d1 = spec["d1"]
         d3 = spec["d3"]
@@ -589,7 +616,8 @@ __global__ __launch_bounds__({group_threads}) void lunatp_uvu_double_bwd_grouped
             lines.append("    }")
         lines.append("    break;")
         lines.append("}")
-        shared_ygg_cases.append("\n".join(lines))
+        if not use_grouped_y:
+            shared_ygg_cases.append("\n".join(lines))
         if not need_grad_weight:
             continue
         lines = [f"case {spec_idx}: {{"]
@@ -693,6 +721,7 @@ constexpr int GEN_NUM_X_GROUPS = {x_group_items_count};
 constexpr int GEN_NUM_SPECS = {specs_count};
 constexpr int GEN_X_CHANNEL_TILE = {x_channel_tile};
 constexpr int GEN_X_THREADS = {x_threads};
+constexpr int GEN_X_ROWS = {x_rows};
 constexpr int GEN_X_MIN_BLOCKS = {x_min_blocks};
 constexpr int GEN_SPEC_CHANNEL_TILE = {spec_channel_tile};
 constexpr int GEN_SPEC_THREADS = {spec_threads};
@@ -710,9 +739,9 @@ constexpr bool GEN_GROUPED_Y = {grouped_edges};
     float *__restrict__ gx_out,
     int64_t num_items,
     bool shared_weight) {{
-    const Index n = blockIdx.x;
+    const Index n = Index(blockIdx.x) * GEN_X_ROWS + threadIdx.x / GEN_X_CHANNEL_TILE;
     const int group = blockIdx.y;
-    const int u = blockIdx.z * GEN_X_CHANNEL_TILE + threadIdx.x;
+    const int u = blockIdx.z * GEN_X_CHANNEL_TILE + threadIdx.x % GEN_X_CHANNEL_TILE;
     if (n >= num_items)
         return;
     switch (group) {{
@@ -813,7 +842,7 @@ std::vector<torch::Tensor> run_second(
     const dim3 x_block(GEN_X_THREADS);
     const dim3 spec_block(GEN_SPEC_THREADS);
     const dim3 gx_grid(
-        static_cast<unsigned int>(x.size(0)),
+        static_cast<unsigned int>((x.size(0) + GEN_X_ROWS - 1) / GEN_X_ROWS),
         GEN_NUM_X_GROUPS,
         static_cast<unsigned int>((GEN_MAX_CHANNELS + GEN_X_CHANNEL_TILE - 1) / GEN_X_CHANNEL_TILE));
     const dim3 grid(
@@ -911,6 +940,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
         specs_count=len(specs),
         x_channel_tile=x_channel_tile,
         x_threads=x_threads,
+        x_rows=x_rows,
         x_min_blocks=x_min_blocks,
         spec_channel_tile=spec_channel_tile,
         spec_threads=spec_threads,
