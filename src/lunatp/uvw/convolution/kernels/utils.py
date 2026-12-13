@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from types import SimpleNamespace
 
 import torch
 
@@ -239,42 +240,43 @@ def get_uvw_conv_weight_layout(specs):
     return ordered, rows, spec_to_group
 
 
-class DeviceKernels:
-    """Launch configuration and cached kernels for one input device."""
-
-    def __init__(self, op, device):
-        self.arch = get_cuda_arch(device)
-        properties = get_device_properties(device)
-        block_threads = get_max_block_threads(device.index, properties)
-        full_rate_fp64 = False
-        if op.compute_dtype == torch.float64:
-            ratio = get_cuda_device_attribute(device.index, CUDA_FP32_TO_FP64_THROUGHPUT_RATIO)
-            full_rate_fp64 = 0 < ratio <= torch.float64.itemsize // torch.float32.itemsize
-        self.meta = dict(
-            op.meta,
-            multiprocessors=properties.multi_processor_count,
-            register_bytes=properties.regs_per_multiprocessor * torch.int32.itemsize // block_threads,
-            shared_limit=properties.shared_memory_per_block,
-            full_rate_fp64=full_rate_fp64,
-        )
-        self.fp64_mma = op.weight_mode == "shared" and full_rate_fp64
-        self.backward_node_limit = None
-
-        self.forward = None
-        self.envelope_forward = None
-        self.external = {}
-        self.envelope_backward = {}
-        self.input_gradient = None
-        self.node_contraction = None
-        self.weight_contraction = None
-        self.output_contraction = None
+def make_device_kernels(op, device):
+    """Build the launch configuration and kernel cache for one device."""
+    arch = get_cuda_arch(device)
+    properties = get_device_properties(device)
+    block_threads = get_max_block_threads(device.index, properties)
+    full_rate_fp64 = False
+    if op.compute_dtype == torch.float64:
+        ratio = get_cuda_device_attribute(device.index, CUDA_FP32_TO_FP64_THROUGHPUT_RATIO)
+        full_rate_fp64 = 0 < ratio <= torch.float64.itemsize // torch.float32.itemsize
+    meta = dict(
+        op.meta,
+        multiprocessors=properties.multi_processor_count,
+        register_bytes=properties.regs_per_multiprocessor * torch.int32.itemsize // block_threads,
+        shared_limit=properties.shared_memory_per_block,
+        full_rate_fp64=full_rate_fp64,
+    )
+    return SimpleNamespace(
+        arch=arch,
+        meta=meta,
+        fp64_mma=op.weight_mode == "shared" and full_rate_fp64,
+        backward_node_limit=None,
+        forward=None,
+        envelope_forward=None,
+        external={},
+        envelope_backward={},
+        input_gradient=None,
+        node_contraction=None,
+        weight_contraction=None,
+        output_contraction=None,
+    )
 
 
 def get_device_kernels(op, device):
     cache = op._device_kernels
     kernels = cache.get(device)
     if kernels is None:
-        kernels = cache.setdefault(device, DeviceKernels(op, device))
+        kernels = cache.setdefault(device, make_device_kernels(op, device))
     return kernels
 
 
