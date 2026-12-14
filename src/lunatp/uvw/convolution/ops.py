@@ -1,15 +1,13 @@
 """UVW graph convolution and autograd bindings."""
 
-from __future__ import annotations
-
 from types import SimpleNamespace
+
 import torch
 
 from ....utils import is_compiling
 from ...graph import LunaTPGraph, get_graph_with_int64_offsets
 from ...utils.layout import select_indexing, compiled_config, compiled_operator
 from ...utils.runtime import prepare_gradient
-from .kernels.utils import get_backward_node_limit, get_uvw_conv_tr_grid_tasks
 from .kernels.forward import run as run_forward
 from .kernels.backward import run as run_backward
 from .kernels.double_backward import run as run_double_backward
@@ -19,6 +17,10 @@ from .kernels_projection.forward import run as run_projection_forward
 from .kernels_projection.backward import run as run_projection_backward
 from .kernels_projection.double_backward import run as run_projection_double_backward
 from .kernels_projection.triple_backward import run as run_projection_triple_backward
+from .kernels.utils import get_backward_node_limit, get_uvw_conv_tr_grid_tasks
+
+
+__all__ = ["lunatp_uvw_conv_func"]
 
 
 @torch.library.custom_op("lunatp::uvw_conv_forward", mutates_args=(),
@@ -276,9 +278,6 @@ def lunatp_uvw_conv_func(
     return UVWConvForward.apply(op, x, edge_attr, weight, graph, env)
 
 
-__all__ = ["lunatp_uvw_conv_func"]
-
-
 class UVWConvForward(torch.autograd.Function):
     @staticmethod
     def forward(ctx, op, x, edge_attr, weight, graph, env):
@@ -436,15 +435,20 @@ class UVWConvDoubleBackward(torch.autograd.Function):
 
 @torch.compiler.assume_constant_result
 def fused_edge_index_limit(meta):
-    # Fused projection needs edge offsets, but never indexes a weight row per edge.
-    specs = meta['generated_specs']
-    parts = sum((spec['in_channels'] + 31) // 32 for spec in specs)
-    edge_span = max(1, meta['in2_dim'] * parts)
+    specs = meta["generated_specs"]
+    limit = (1 << 31) - 1024
+    edge_stride = max(1, meta["in2_dim"])
+    # Double backward flattens edge tiles and pairs of weight tiles into grid.x.
+    tiles = sum((spec["path_channels"] * spec["out_channels"] + 31) // 32 for spec in specs)
+    graph_limit = 32 * (limit // max(1, (tiles + 1) // 2))
+    if tiles > 65535:
+        # Retain the conservative dispatch for grids with large path tables.
+        edge_stride *= sum((spec["in_channels"] + 31) // 32 for spec in specs)
     grid_span = get_uvw_conv_tr_grid_tasks(meta) if specs else 1
-    return ((1 << 31) - 1024) // max(edge_span, grid_span)
+    return min(limit // max(edge_stride, grid_span), graph_limit)
 
 
-def projected_conv(
+def _projected_conv(
     x: torch.Tensor,
     edge_attr: torch.Tensor,
     edge_features: torch.Tensor,

@@ -17,6 +17,7 @@ def double_backward_header(projection_direction, radial_columns, affine, channel
     return (
         r'''
 #include <torch/extension.h>
+#include <type_traits>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAException.h>
@@ -1231,9 +1232,9 @@ def contraction_case(path, spec):
     terms = spec["terms"]
     lines = [
         f"case {path}: {{",
-        f"    const Index x = xb + {spec['x_offset']} + u * {d1};",
+        f"    const NodeOffset x = xb + {spec['x_offset']} + u * {d1};",
         f"    const Index y = yb + {spec['y_offset']};",
-        f"    const Index g = gb + {spec['out_offset']} + u * {d3};",
+        f"    const NodeOffset g = gb + {spec['out_offset']} + u * {d3};",
     ]
     for j in range(d2):
         lines.extend((
@@ -1334,7 +1335,7 @@ def graph_pair_case(kind, paths, specs):
         result = []
         for group, ((offset, dim, _), owners) in enumerate(ggroups.items()):
             result += [f"{padding}if ({active(owners)}) {{",
-                       f"{padding}    const Index gb = Index(receiver) * OutputDim + {offset} + u{owners[0]} * {dim};"]
+                       f"{padding}    const NodeOffset gb = NodeOffset(receiver) * OutputDim + {offset} + u{owners[0]} * {dim};"]
             result += [f"{padding}    atomicAdd(out.g + gb + {k}, dg{group}_{k});" for k in range(dim)]
             result += [f"{padding}}}"]
         return result
@@ -1346,7 +1347,7 @@ def graph_pair_case(kind, paths, specs):
               "        if constexpr (!NeedGradOut) {",
               "            if (receiver != dst) {", "                if (out.x || out.y) {"]
     for group, ((offset, dim, _), owners) in enumerate(ggroups.items()):
-        lines += [f"                    const Index gb{group} = Index(dst) * OutputDim + {offset} + u{owners[0]} * {dim};"]
+        lines += [f"                    const NodeOffset gb{group} = NodeOffset(dst) * OutputDim + {offset} + u{owners[0]} * {dim};"]
         lines += [f"                    cached_g{group}_{k} = ({active(owners)}) ? __ldg(in.g + gb{group} + {k}) : 0.f;"
                   for k in range(dim)]
     lines += ["                }", "                receiver = dst;", "            }", "        }",
@@ -1357,7 +1358,7 @@ def graph_pair_case(kind, paths, specs):
         lines += [f"            dg{group}_{k} = 0.f;" for k in range(dim)]
     lines += ["            receiver = dst;", "        }"]
     for group, ((offset, dim, _), owners) in enumerate(xgroups.items()):
-        lines += [f"        const Index xb{group} = Index(source) * InputDim + {offset} + u{owners[0]} * {dim};"]
+        lines += [f"        const NodeOffset xb{group} = NodeOffset(source) * InputDim + {offset} + u{owners[0]} * {dim};"]
         for i in range(dim):
             lines += [f"        const float x{group}_{i} = ({active(owners)}) ? __ldg(in.x + xb{group} + {i}) : 0.f;",
                       f"        const float rx{group}_{i} = in.rx && ({active(owners)}) ? __ldg(in.rx + xb{group} + {i}) : 0.f;",
@@ -1380,7 +1381,7 @@ def graph_pair_case(kind, paths, specs):
             lines += [f"            const float dry{j} = in.ry ? w.value * ry{ygroup}_{j} : 0.f;",
                       f"            const float ty{j} = (in.rphi || (ProjectionDirection && in.rprojection) || (RadialAffine && in.rbias)) ? fmaf(w.direction, y{ygroup}_{j}, dry{j}) : dry{j};"]
         lines += ["            if (out.x || out.y) {",
-                  f"                const Index gb = Index(dst) * OutputDim + {spec['out_offset']} + u{member} * {d3};"]
+                  f"                const NodeOffset gb = NodeOffset(dst) * OutputDim + {spec['out_offset']} + u{member} * {d3};"]
         lines += [f"                const float g{k} = NeedGradOut ? __ldg(in.g + gb + {k}) : cached_g{ggroup}_{k};" for k in range(d3)]
         classes = build_signed_ij_classes(spec["terms"], spec_y_offset=0, y_name_base=0)
         for group in classes:
@@ -1417,7 +1418,7 @@ def graph_pair_case(kind, paths, specs):
             lines += [f"            if ((DenseWeightTiles || {condition}) && 4 * (irow + 1) >= {dim}) {{",
                       "                __syncwarp(channel_mask());",
                       f"                const float values[] = {{{values}}};",
-                      f"                publish_warp(out.x + Index(source) * InputDim + {offset} + tile{owners[0]}.channel * {dim}, scratch, lane, values);",
+                      f"                publish_warp(out.x + NodeOffset(source) * InputDim + {offset} + tile{owners[0]}.channel * {dim}, scratch, lane, values);",
                       f"            }} else if ({active(owners)}) {{"]
         else:
             lines += [f"            if ({active(owners)}) {{"]
@@ -1450,7 +1451,7 @@ def terminal_pair_case(path, spec, *, direction_plane, cache_grad_out):
         "        const Index edge = first_edge + row;",
         "        const int src = __ldg(in.src + edge), dst = __ldg(in.dst + edge);",
     ]
-    receiver_base = f"            const Index gb = Index(dst) * OutputDim + {spec['out_offset']} + u * {d3};"
+    receiver_base = f"            const NodeOffset gb = NodeOffset(dst) * OutputDim + {spec['out_offset']} + u * {d3};"
     if cache_grad_out:
         lines += ["        if (dst != previous_dst) {", receiver_base]
         lines += [f"            g{k} = __ldg(in.g + gb + {k});" for k in range(d3)]
@@ -1459,7 +1460,7 @@ def terminal_pair_case(path, spec, *, direction_plane, cache_grad_out):
         "        if (src != previous_source || dst != previous_dst) {",
         "            previous_source = src;",
         "            previous_dst = dst;",
-        f"            const Index xb = Index(src) * InputDim + {spec['x_offset']} + u * {d1};",
+        f"            const NodeOffset xb = NodeOffset(src) * InputDim + {spec['x_offset']} + u * {d1};",
     ]
     if not cache_grad_out:
         lines += [receiver_base]
@@ -1592,9 +1593,9 @@ CUTLASS_DEVICE Directional<false> edge_contraction(
 ) {{
     if (edge >= in.edges || (!DenseWeightTiles && lane >= tile.count)) return {{}};
     const int u = tile.channel + lane;
-    const Index xb = Index(__ldg(in.src + edge)) * InputDim;
+    const NodeOffset xb = NodeOffset(__ldg(in.src + edge)) * InputDim;
     const Index yb = edge * EdgeDim;
-    const Index gb = Index(__ldg(in.dst + edge)) * OutputDim;
+    const NodeOffset gb = NodeOffset(__ldg(in.dst + edge)) * OutputDim;
     switch (tile.path) {{
 {contraction_cases}
     }}
@@ -1649,6 +1650,7 @@ def make_source(op, *, warp_size, projection_direction=True, radial_columns=128,
     storage = "__constant__ " if len(tiles) <= 1024 else "const "
     tile_data = "\n".join(tiles)
     constants = f"""
+using NodeOffset = std::make_unsigned_t<Index>;
 constexpr int InputDim = {op.in1_dim};
 constexpr int EdgeDim = {op.in2_dim};
 constexpr int OutputDim = {op.out_dim};

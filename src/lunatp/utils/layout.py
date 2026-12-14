@@ -483,6 +483,17 @@ def configure_indexing(op: Any, meta: dict[str, Any], mode: Mode, index_bits: in
     if mode == "uvu_conv":
         # The compact forward split schedule packs a chunk ID into 16 bits.
         op.index_edge_limit = min(op.index_edge_limit, 40 * 65535)
+
+        # Projected convolution addresses the features directly. Its double backward
+        # flattens 64-edge tiles and channel tiles into the same launch dimension.
+        tile = min(32, max(8, 1 << (max(channels) - 1).bit_length()))
+        tiles = sum((c + tile - 1) // tile for c in channels)
+        # Node feature addresses use unsigned offsets; graph traversal remains signed.
+        node_offset_limit = (1 << 32) - 1
+        op.projection_node_limit = min(limit, node_offset_limit // max(1, dims[0], dims[2]))
+        op.projection_edge_limit = min(limit // max(1, dims[1]), 64 * (limit // tiles))
+        if tiles > 65535:
+            op.projection_edge_limit = 0
     if mode == "uvw_conv" and shared:
         op.index_node_limit = min(
             op.index_node_limit, 16 * 65535 // max(s["d3"] for s in specs)
@@ -532,7 +543,7 @@ def compiled_operator(config: str) -> Any:
     return restore_compiled_operator(config)
 
 
-@torch.compiler.assume_constant_result  # type: ignore[untyped-decorator]
+@torch.compiler.assume_constant_result
 def compiled_wide_operator(config: str) -> Any:
     op = compiled_operator(config)
     prepare_indexing(op)

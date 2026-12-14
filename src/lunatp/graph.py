@@ -47,11 +47,9 @@ class LunaTPGraph:
         uuu = UuuConvGraphTables(*inputs)
         segments = self.source_segments
         max_degree, split_nodes = self._forward_stats
-        # Unsplit graphs use the same launch layout when the topology is refreshed.
         uvu = UvuConvGraphTables(*inputs, segments,
                                 node_tiers=self.node_tiers,
-                                max_in_degree=max_degree if split_nodes else 0,
-                                split_nodes=split_nodes)
+                                max_in_degree=max_degree, split_nodes=split_nodes)
         self._tables[("uuu", bits)] = uuu
         self._tables[("uvu", bits)] = uvu
 

@@ -2592,15 +2592,23 @@ def run_edge(
     index_bits = 64 if largest >= 2**31 else op.index_bits
     arch = get_cuda_arch(x.device)
     projection_direction = rprojection is not None
-    # With no projection direction, the radial-only GEMM has scalar operands.
-    radial_limit = 64 if live[2] and not live[3] and not projection_direction else 128
+    specs = op.meta["generated_specs"]
+    radial_only = live[2] and not live[3] and not projection_direction
+    full_radial = (
+        radial_only and 3 * TERMINAL_RADIAL_COLUMNS <= 4 * radial_dim <= 4 * TERMINAL_RADIAL_COLUMNS
+        and edges >= RECEIVER_RADIAL_TILE * x.shape[0]
+        and all(s["out_channels"] >= RECEIVER_EDGE_TILE
+                and max(s["d1"], s["d2"], s["d3"]) <= 5 for s in specs)
+    )
+    # For dense low-angular work, a full radial tile avoids producing the
+    # same angular adjoint twice. Use fewer graph rows to cover more CTAs.
+    radial_limit = TERMINAL_RADIAL_COLUMNS // (2 if radial_only and not full_radial else 1)
     radial_columns = min(radial_limit, max(16, 1 << (radial_dim - 1).bit_length()))
     # Short accumulator tiles help small radial and angular contractions.
     # The larger tile reuses projection and graph data across more edge rows.
     small_graph = radial_dim <= 32 and all(
         max(spec["d1"], spec["d2"], spec["d3"]) <= 5 for spec in op.meta["generated_specs"]
     )
-    specs = op.meta["generated_specs"]
     shorter_angular_tile = (
         64 <= radial_dim <= radial_columns and any(s["d3"] >= 7 for s in specs)
     )
@@ -2616,7 +2624,7 @@ def run_edge(
             3 * angular >= projection
             and tile_bytes <= shared_memory_budget(properties, 5)
         )
-    graph_rows = 32 if small_graph or shorter_angular_tile else 64
+    graph_rows = 32 if small_graph or shorter_angular_tile or full_radial else 64
     input_adjoint = projection_direction and not any(active[:3]) and live == (True, True, True, False, False)
     key = arch, index_bits, projection_direction, radial_columns, graph_rows, input_adjoint, bias is not None
     extensions = getattr(op, "weight_double_backward_extensions", None)
@@ -4409,7 +4417,8 @@ def run(op, x, y, phi, projection, grad_out, rx, ry, rphi, rprojection, graph, *
     specs = op.meta["generated_specs"]
     radial = phi.shape[1]
     with_bias = bias is not None
-    wide_output = any(s["out_channels"] > 32 for s in specs)
+    columns, components = receiver_moment_dimensions(op)
+    wide_output = columns > RECEIVER_EDGE_TILE
     wide_radial = (
         RECEIVER_EDGE_TILE <= radial
         and radial + with_bias <= 65535 * RECEIVER_RADIAL_TILE
@@ -4419,7 +4428,19 @@ def run(op, x, y, phi, projection, grad_out, rx, ry, rphi, rprojection, graph, *
     wide = wide_radial or (
         radial + with_bias <= 20 and phi.shape[0] >= 8 * x.shape[0] and wide_output
     )
+    narrow_angular = (
+        RECEIVER_RADIAL_TILE // 2 <= radial <= RECEIVER_RADIAL_TILE
+        and phi.shape[0] >= RECEIVER_RADIAL_TILE * x.shape[0]
+        and 0 < columns <= RECEIVER_RADIAL_TILE
+        and 7 < components <= RECEIVER_RADIAL_TILE
+    )
+    frozen_projection = (
+        not with_bias and (wide or narrow_angular) and radial <= RECEIVER_EDGE_TILE
+        and rprojection is None and tuple(needs) == (True, True, True, False, True)
+    )
+    required = (*values, *(directions[:3] if frozen_projection else directions))
     max_columns = 128 if wide else RECEIVER_EDGE_TILE
+    max_components = RECEIVER_RADIAL_TILE if narrow_angular else 7
     narrow = short_moments = False
     if not with_bias and 0 < radial <= RECEIVER_EDGE_TILE and phi.shape[0] >= 4 * x.shape[0]:
         narrow = bool(specs) and all(s["out_channels"] < RECEIVER_RADIAL_TILE for s in specs)
@@ -4432,7 +4453,7 @@ def run(op, x, y, phi, projection, grad_out, rx, ry, rphi, rprojection, graph, *
             and phi.shape[0] < receiver_min_neighbors(radial) * x.shape[0]
         )
     if not (
-        tuple(needs) == (True,) * 5
+        (tuple(needs) == (True,) * 5 or frozen_projection)
         and x.is_cuda and x.shape[0] > 0 and phi.shape[0] > 0
         and (8 <= radial or (short_moments and narrow))
         and (radial <= RECEIVER_EDGE_TILE - with_bias or wide_radial)
@@ -4440,15 +4461,16 @@ def run(op, x, y, phi, projection, grad_out, rx, ry, rphi, rprojection, graph, *
         and graph.src.device == graph.dst_rowptr.device == x.device
         and graph.src.is_contiguous() and graph.dst_rowptr.is_contiguous()
         and all(t is not None and t.dtype == torch.float32 and t.device == x.device
-                and t.is_contiguous() and t.numel() < 2**31 for t in (*values, *directions))
-        and specs and all(max(s["d1"], s["d2"], s["d3"]) <= 7 and 1 <= s["out_channels"] <= max_columns
-                          for s in specs)
+                and t.is_contiguous() and t.numel() < 2**31 for t in required)
+        and specs and all(max(s["d1"], s["d2"], s["d3"]) <= max_components
+                          and 1 <= s["out_channels"] <= max_columns for s in specs)
         and (wide or with_bias or short_moments or any(max(s["d1"], s["d2"], s["d3"]) > 3 for s in specs))
     ):
         return run_receiver_projection(op, *values, *directions, graph, needs=needs,
                                        bias=bias, rbias=rbias)
     result = run_bounded_moments(
         op, values, directions, graph, bias=bias, rbias=rbias, wide=wide, wide_radial=wide_radial,
+        projection_grad=not frozen_projection, shard_receivers=narrow_angular,
     )
     if result is None:
         return run_receiver_projection(op, *values, *directions, graph, needs=needs, bias=bias, rbias=rbias)
@@ -4456,7 +4478,7 @@ def run(op, x, y, phi, projection, grad_out, rx, ry, rphi, rprojection, graph, *
 
 
 def run_bounded_moments(op, values, directions, graph, *, bias, rbias=None,
-                        first_order=False, wide=False, wide_radial=False):
+                        first_order=False, wide=False, wide_radial=False, projection_grad=True, shard_receivers=False):
     x, _, phi, _, _ = values
     with_bias = bias is not None
     radial = phi.shape[1]
@@ -4464,7 +4486,7 @@ def run_bounded_moments(op, values, directions, graph, *, bias, rbias=None,
     mixed = any(s["edge_channels"] > 1 for s in specs)
     shards = ()
     node_tasks = x.shape[0]
-    if first_order or mixed or with_bias or wide:
+    if first_order or mixed or with_bias or wide or shard_receivers:
         node_order, split_nodes, split_shift = forward_shards(graph, phi.shape[0], x.shape[0])
         if node_order is not None:
             if not first_order:
@@ -4473,7 +4495,7 @@ def run_bounded_moments(op, values, directions, graph, *, bias, rbias=None,
             node_tasks += split_nodes * ((1 << split_shift) - 1)
     # The wide receiver GEMM already reuses a full projection panel on
     # regular graphs with enough independent receiver tiles.
-    if (first_order and wide and not shards and radial <= RECEIVER_RADIAL_TILE
+    if (first_order and projection_grad and wide and not shards and radial <= RECEIVER_RADIAL_TILE
             and node_tasks >= 4 * get_device_properties(x.device).multi_processor_count
             and all(spec["edge_channels"] == 1 and spec["out_channels"] >= 2 * RECEIVER_EDGE_TILE
                     and max(spec["d1"], spec["d2"], spec["d3"]) <= 7 for spec in specs)):
@@ -4481,15 +4503,19 @@ def run_bounded_moments(op, values, directions, graph, *, bias, rbias=None,
     extensions = getattr(op, "weight_double_backward_extensions", None)
     if extensions is None:
         extensions = op.weight_double_backward_extensions = {}
-    key = "bounded_moments", radial, wide, wide_radial, bool(shards), with_bias, x.device, first_order
+    key = (
+        "bounded_moments", radial, wide, wide_radial, bool(shards), with_bias, x.device,
+        first_order, projection_grad,
+    )
     entry = extensions.get(key)
     if entry is None:
         source = make_bounded_moment_source(
             op, radial, weight_specs(op.meta), shard_receivers=bool(shards),
             with_bias=with_bias, path_storage=wide, radial_tile=RECEIVER_RADIAL_TILE if wide_radial else None,
             pack_grad_out=wide and not first_order, device=get_device_properties(x.device),
-            first_order=first_order, feature_directions=not first_order,
-            projection_direction=not first_order, compact_projection=first_order,
+            first_order=first_order, feature_directions=not first_order, need_projection=projection_grad,
+            projection_direction=not first_order and projection_grad,
+            compact_projection=first_order or not projection_grad,
         )
         native = load_cuda_extension(
             "lunatp_uvwconv_weight_first_moments" if first_order else
@@ -4516,7 +4542,10 @@ def run_bounded_moments(op, values, directions, graph, *, bias, rbias=None,
     if ((node_tasks + group - 1) // group) * tiles >= 2**31:
         return None
     inputs = values[:4] if first_order else values
-    outputs = tuple(torch.empty_like(t, memory_format=torch.contiguous_format) for t in inputs)
+    outputs = tuple(
+        torch.empty_like(t, memory_format=torch.contiguous_format) if i != 3 or projection_grad else None
+        for i, t in enumerate(inputs)
+    )
     grad_outputs = (*outputs, None) if first_order else outputs
     if with_bias:
         dbias = torch.empty_like(bias, memory_format=torch.contiguous_format)
@@ -4530,28 +4559,34 @@ def run_bounded_moments(op, values, directions, graph, *, bias, rbias=None,
 
 
 @lru_cache(maxsize=128)
-def first_moment_dimensions(op):
+def receiver_moment_dimensions(op):
     specs = op.meta["generated_specs"]
     columns = max((spec["out_channels"] for spec in specs), default=0)
     components = max((max(spec["d1"], spec["d2"], spec["d3"]) for spec in specs), default=0)
     return columns, components
 
 
-def run_first_moments(op, x, y, phi, projection, g, graph, bias=None):
+def run_first_moments(op, x, y, phi, projection, g, graph, bias=None, *, projection_grad=True):
     radial = phi.shape[1]
     hidden = radial + (bias is not None)
     if (op.index_bits != 32 or hidden > RECEIVER_EDGE_TILE or radial < RECEIVER_RADIAL_TILE // 2
             or not x.shape[0] or y.shape[0] < 8 * x.shape[0]
             or graph.src.dtype != torch.int32 or graph.dst_rowptr.dtype != torch.int32):
         return None
-    columns, components = first_moment_dimensions(op)
+    columns, components = receiver_moment_dimensions(op)
     if not 0 < columns <= 4 * RECEIVER_EDGE_TILE or components > RECEIVER_EDGE_TILE // 2:
         return None
     wide = columns > RECEIVER_EDGE_TILE
     # Keep a complete radial panel in shared memory and use degree-balanced
     # receiver groups when the scalar tiles have more projection or CG work.
     affine_angular = bias is not None and components > 3
-    if not (wide or hidden > RECEIVER_RADIAL_TILE or affine_angular):
+    narrow_angular = columns <= RECEIVER_EDGE_TILE // 4 and components >= RECEIVER_EDGE_TILE // 4
+    short_frozen = not projection_grad and wide and hidden <= RECEIVER_RADIAL_TILE
+    if not (narrow_angular or short_frozen
+            or projection_grad and (wide or hidden > RECEIVER_RADIAL_TILE or affine_angular)):
         return None
     values = x, y, phi, projection, g
-    return run_bounded_moments(op, values, (None,) * 4, graph, bias=bias, first_order=True, wide=wide)
+    return run_bounded_moments(
+        op, values, (None,) * 4, graph, bias=bias, first_order=True, wide=wide,
+        projection_grad=projection_grad,
+    )

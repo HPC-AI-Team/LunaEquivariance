@@ -1803,8 +1803,8 @@ def run(op, x, y, phi, projection, g, graph, *, needs=(True, True, True, True)):
     if not any(needs):
         return (None, None, None, None)
     needs = tuple(needs)
-    if all(needs):
-        moments = run_first_moments(op, x, y, phi, projection, g, graph)
+    if all(needs[:3]):
+        moments = run_first_moments(op, x, y, phi, projection, g, graph, projection_grad=needs[3])
         if moments is not None:
             return moments
     radial, nodes = phi.shape[1], x.shape[0]

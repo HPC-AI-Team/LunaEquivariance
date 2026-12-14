@@ -21,11 +21,11 @@ from .uuu.convolution.ops import lunatp_uuu_conv_func
 from .uuu.convolution.kernels.utils import build_uuu_conv_metadata, configure_uuu_conv
 from .uvu.tensor_product.ops import lunatp_uvu_func
 from .uvu.tensor_product.kernels.utils import build_uvu_metadata
-from .uvu.convolution.ops import projected_conv as run_uvu_projected_conv, lunatp_uvu_conv_func
+from .uvu.convolution.ops import _projected_conv as _uvu_projected_conv, lunatp_uvu_conv_func
 from .uvu.convolution.kernels.utils import build_uvu_conv_metadata, configure_uvu_conv
 from .uvw.tensor_product.ops import lunatp_uvw_func
 from .uvw.tensor_product.kernels.utils import build_uvw_metadata
-from .uvw.convolution.ops import projected_conv as run_uvw_projected_conv, lunatp_uvw_conv_func
+from .uvw.convolution.ops import _projected_conv as _uvw_projected_conv, lunatp_uvw_conv_func
 from .uvw.convolution.kernels.utils import (
     FORWARD_SPLIT_CHANNELS, BACKWARD_NEIGHBOR_SPLITS,
     NODE_NEIGHBOR_SPLITS, get_uvw_conv_backward_grid_tasks,
@@ -208,7 +208,7 @@ def cached_tensor_product(
 
 
 @torch.compiler.assume_constant_result
-def projected_conv_config(*args):
+def _projected_conv_config(*args):
     with _disable_current_modes():
         return cached_tensor_product(*args)
 
@@ -281,7 +281,7 @@ def tensor_product_conv(
     if config is None:
         if irreps_in1 is None or irreps_in2 is None or irreps_out is None or instructions is None:
             raise TypeError("Supply irreps and instructions, or a prepared config")
-        prepare = projected_conv_config if projected else cached_tensor_product
+        prepare = _projected_conv_config if projected else cached_tensor_product
         config = prepare(
             irreps_in1 if isinstance(irreps_in1, str) else str(Irreps(irreps_in1)),
             irreps_in2 if isinstance(irreps_in2, str) else str(Irreps(irreps_in2)),
@@ -296,11 +296,11 @@ def tensor_product_conv(
         return config.run(config, x, edge_attr, weight, graph=graph, **kwargs)
 
     if config.index_mode == "uvu_conv":
-        run = run_uvu_projected_conv
+        run = _uvu_projected_conv
     elif config.index_mode == "uvw_conv":
         if config.weight_mode != "external":
             raise ValueError("Radial projection requires external per-edge weights")
-        run = run_uvw_projected_conv
+        run = _uvw_projected_conv
     else:
         raise ValueError("Radial projection requires a UVU or UVW convolution configuration")
     if config.compute_dtype != torch.float32:
