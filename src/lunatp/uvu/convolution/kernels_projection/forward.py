@@ -13,6 +13,7 @@ from ....utils.layout import canonical_signed_signature
 
 CUDA_HEADER = r"""
 #include <torch/extension.h>
+#include <type_traits>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cutlass/gemm/threadblock/default_mma.h>
@@ -325,12 +326,12 @@ __device__ __forceinline__ void accumulate(
             Add || edge_begin + row != rowptr[node] || edge_begin + stop != node_end;
         float sum[D3] = {};
         for (; row < stop; ++row) {
-            const float* a = x + Index(src[row]) * InputDim + XOffset + u * D1;
+            const float* a = x + NodeOffset(src[row]) * InputDim + XOffset + u * D1;
             const float* b = y + row * EdgeDim + YOffset;
             const float w = weights[row][col];
             Contract(a, b, WithBias && !VECTOR_PROJECTION ? w + weight_bias : w, sum);
         }
-        float* result = out + Index(node) * OutputDim + OutOffset + u * D3;
+        float* result = out + NodeOffset(node) * OutputDim + OutOffset + u * D3;
         store_receiver<CacheEdges, D3>(result, sum, scratch, partial);
     }
 }
@@ -350,11 +351,11 @@ __device__ __forceinline__ void accumulate_pair(
             edge_begin + row != rowptr[node] || edge_begin + stop != node_end;
         float sum0[D30] = {}, sum1[D31] = {};
         for (; row < stop; ++row) {
-            const float* a = x + Index(src[row]) * InputDim + XOffset + u * D1;
+            const float* a = x + NodeOffset(src[row]) * InputDim + XOffset + u * D1;
             const float* b = y + row * EdgeDim + YOffset;
             Contract(a, b, weights[row][col], weights[row][col + ChannelTile], sum0, sum1);
         }
-        float* base = out + Index(node) * OutputDim;
+        float* base = out + NodeOffset(node) * OutputDim;
         store_receiver<CacheEdges, D30>(base + Out0 + u * D30, sum0, scratch, Add0 || partial);
         store_receiver<CacheEdges, D31>(base + Out1 + u * D31, sum1, scratch, Add1 || partial);
     }
@@ -820,6 +821,7 @@ def make_forward_source(op, phi_aligned, with_bias=False, *,
         panels = (chunks + chunks_per_panel - 1) // chunks_per_panel
     phi_vector = (2 if vector and rows == 32 else 4) if phi_aligned else 1
     constants = f"""
+using NodeOffset = std::make_unsigned_t<Index>;
 constexpr int InputDim = {op.in1_dim};
 constexpr int EdgeDim = {op.in2_dim};
 constexpr int OutputDim = {op.out_dim};

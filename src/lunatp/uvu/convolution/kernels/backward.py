@@ -68,13 +68,13 @@ def make_uvu_conv_bwd_source(
 ):
     """Generate a precision-specialized first-order derivative and its scratch layout."""
     device = torch.device("cuda", torch.cuda.current_device())
-    return make_uvu_conv_bwd_source_for_device(
+    return _make_uvu_conv_bwd_source(
         op, get_device_properties(device),
         with_env=with_env, need_grad_env=need_grad_env, with_l0=with_l0,
     )
 
 
-def make_uvu_conv_bwd_source_for_device(
+def _make_uvu_conv_bwd_source(
     op, properties, *, with_env=False, need_grad_env=False, with_l0=False,
     short_rows=False, edge_workers=1, small_source_grid=False,
 ):
@@ -722,7 +722,7 @@ def run(op, x, y, w, g, graph, env, gl0, *, needs=(True, True, True, False)):
     cache_name = f"_source_first_ext_{flags}_{registers_per_sm}_{max_warps}"
     cached = getattr(op, cache_name, None)
     if cached is None:
-        source, *layout = make_uvu_conv_bwd_source_for_device(
+        source, *layout = _make_uvu_conv_bwd_source(
             op, properties,
             with_env=with_env,
             need_grad_env=need_grad_env,

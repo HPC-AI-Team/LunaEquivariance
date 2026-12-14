@@ -1,6 +1,5 @@
 """UVU graph convolution and autograd bindings."""
 
-from __future__ import annotations
 
 import torch
 
@@ -18,6 +17,9 @@ from .kernels_projection.forward import run as run_projection_forward
 from .kernels_projection.backward import run as run_projection_backward
 from .kernels_projection.double_backward import run as run_projection_double_backward
 from .kernels_projection.triple_backward import run as run_projection_triple_backward
+
+
+__all__ = ["lunatp_uvu_conv_func"]
 
 
 @torch.library.custom_op("lunatp::uvu_conv_forward", mutates_args=(),
@@ -217,9 +219,6 @@ def lunatp_uvu_conv_func(
     return UVUConvForward.apply(
         op, x, edge_attr, weight, graph_tables, env, return_l0_feat
     )
-
-
-__all__ = ["lunatp_uvu_conv_func"]
 
 
 class UVUConvForward(torch.autograd.Function):
@@ -591,7 +590,7 @@ conv_weight_backward.register_autograd(projection_backward_backward, setup_conte
 conv_weight_double_backward.register_autograd(projection_double_backward_backward, setup_context=setup_projection_backward)
 
 
-def projected_conv(
+def _projected_conv(
     x: torch.Tensor,
     edge_attr: torch.Tensor,
     edge_features: torch.Tensor,
@@ -602,8 +601,9 @@ def projected_conv(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     compiling = is_compiling()
-    if (graph.src_rowptr.dtype == torch.int64 or x.shape[0] > config.index_node_limit
-            or edge_attr.shape[0] > config.index_edge_limit
+    if (graph.src_rowptr.dtype == torch.int64 or x.shape[0] > config.projection_node_limit
+            or edge_attr.shape[0] > config.projection_edge_limit
+            or edge_features.shape[1] > 16 * 65535  # Third-order radial tiles in grid.y/z.
             or edge_features.numel() > 2**31 - 1 or projection.numel() > 2**31 - 1):
         config = select_indexing(config, x.shape[0], edge_attr.shape[0])
     if config.index_bits == 64:

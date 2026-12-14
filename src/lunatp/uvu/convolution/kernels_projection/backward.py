@@ -13,7 +13,7 @@ from .....utils.streams import STREAM_SOURCE
 
 def make_angular_path(path, spec):
     d1, d2, d3 = (spec[key] for key in ("d1", "d2", "d3"))
-    lines = [f"const Element* g = inputs.g + Index(dst) * kOut + {spec['out_offset']} + channel * {d3};"]
+    lines = [f"const Element* g = inputs.g + NodeOffset(dst) * kOut + {spec['out_offset']} + channel * {d3};"]
     lines += [f"const Element g{k} = g[{k}];" for k in range(d3)]
     # Contract g against y for dx/dW, and against x for dy.
     lines += [f"Element a{i} = 0;" for i in range(d1)]
@@ -61,7 +61,7 @@ struct Path{path} {{
     __device__ __forceinline__ static Element backward(
         const Inputs& inputs, EdgeIndex edge, int src, int dst, int channel,
         Element weight, Element (&dx)[XDim], Element (&dy)[YDim]) {{
-        const Element* x = inputs.x + Index(src) * kX + XOffset + channel * XDim;
+        const Element* x = inputs.x + NodeOffset(src) * kX + XOffset + channel * XDim;
         const Element* y = inputs.y + Index(edge) * kY + YOffset;
         return backward_loaded<DX, DY, DW>(inputs, dst, channel, weight, x, y, dx, dy);
     }}
@@ -103,6 +103,8 @@ def backward_cuda(config, paths, panels, span_cases, *, parallel, split_input_ad
     return (
         r'''
 #include <torch/extension.h>
+#include <numeric>
+#include <type_traits>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -185,25 +187,42 @@ using HighFeatureMma = WarpGemm<kMmaRows, kHighFeatures / 2, RowMajor, ColumnMaj
 constexpr int kParameterWarpRows = kWarpRows;
 constexpr int kParameterWarpM = kFeatureTile / kParameterWarpRows;
 constexpr int kParameterWarpN = kPanelChannels / kWarpColumns;
+constexpr int kParameterRowsPerLane = kParameterWarpM / (kParameterWarpN < 8 ? 8 : 4);
+constexpr int kParameterLaneM = std::gcd(kParameterRowsPerLane, std::min(kParameterRowsPerLane, 4));
 using ProjectionMma = WarpGemm<kParameterWarpM, kParameterWarpN, ColumnMajor, RowMajor,
-    kParameterWarpM < 16 ? 2 : 4, std::max(1, kParameterWarpN / 8)>;
+    kParameterLaneM, std::max(1, kParameterWarpN / 8)>;
 static_assert(WeightMma::InstructionShape::kM == 1 &&
               WeightMma::InstructionShape::kN == 1 &&
               WeightMma::InstructionShape::kK == 1, "IEEE SIMT GEMM required");
 
-// H and P^T both have a contiguous reduction axis in shared memory.
 template <class Mma>
+__device__ __forceinline__ typename Mma::FragmentB load_edge_projection(
+    const Element* projection, int channel, int lane) {
+    typename Mma::FragmentB fragment;
+    #pragma unroll
+    for (int k = 0; k < Mma::Shape::kN / 8; ++k) {
+        const Element* ptr = projection + (((lane >> 1) & 7) + k * 8) * kPanelLd + channel;
+        cutlass::Array<Element, 4> values;
+        cutlass::arch::shared_load(values, ptr);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) fragment[k * 4 + i] = values[i];
+    }
+    return fragment;
+}
+
+// Reuse the same angular adjoints when both radial panels are resident.
+template <class Mma, class SecondMma = Mma>
 __device__ __forceinline__ void accumulate_edge_features(
-    typename Mma::FragmentC& sum, const Element* dw, const Element* projection) {
-    const int lane_id = threadIdx.x & 31;
+    typename Mma::FragmentC& sum, const Element* dw, const Element* projection,
+    typename SecondMma::FragmentC* second_sum = nullptr, const Element* second_projection = nullptr) {
+    const int lane = threadIdx.x & 31;
     Mma mma;
     #pragma unroll 1
     for (int q = 0; q < kPanelChannels; q += 4) {
         typename Mma::FragmentA a;
-        typename Mma::FragmentB b;
         #pragma unroll
         for (int row = 0; row < kMmaRows / 4; ++row) {
-            const int mma_row = ((lane_id & 1) | ((lane_id >> 3) & 2)) * 4;
+            const int mma_row = ((lane & 1) | ((lane >> 3) & 2)) * 4;
             const int local_row = mma_row + row % 4 + (row / 4) * 16;
             const Element* ptr = dw + local_row * kPanelLd + q;
             cutlass::Array<Element, 4> values;
@@ -211,16 +230,12 @@ __device__ __forceinline__ void accumulate_edge_features(
             #pragma unroll
             for (int i = 0; i < 4; ++i) a[row * 4 + i] = values[i];
         }
-        #pragma unroll
-        for (int k = 0; k < Mma::Shape::kN / 8; ++k) {
-            const Element* ptr = projection
-                + (((lane_id >> 1) & 7) + k * 8) * kPanelLd + q;
-            cutlass::Array<Element, 4> values;
-            cutlass::arch::shared_load(values, ptr);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) b[k * 4 + i] = values[i];
+        mma(sum, a, load_edge_projection<Mma>(projection, q, lane), sum);
+        if (second_sum) {
+            SecondMma second_mma;
+            second_mma(*second_sum, a, load_edge_projection<SecondMma>(second_projection, q, lane),
+                       *second_sum);
         }
-        mma(sum, a, b, sum);
     }
 }
 
@@ -352,6 +367,25 @@ __device__ __forceinline__ void load_phi(
     }
 }
 
+template <class Path, class Tile>
+__device__ __forceinline__ void add_edge_gradient(
+    Tile& tile, const InputGrads& grads, int row, EdgeIndex edge, int lane,
+    const Element (&dy)[Path::YDim]) {
+    #pragma unroll
+    for (int j = 0; j < Path::YDim; ++j) {
+        Element value = dy[j];
+        #pragma unroll
+        for (int d = kChannels / 2; d > 0; d >>= 1)
+            value += __shfl_down_sync(0xffffffffu, value, d, kChannels);
+        if (lane == 0 && edge >= 0) {
+            if constexpr (kStageEdgeGrad)
+                tile.dy[row * kY + Path::YOffset + j] += value;
+            else
+                atomicAdd(grads.dy + Index(edge) * kY + Path::YOffset + j, value);
+        }
+    }
+}
+
 template <class Path, bool DX, bool DY, bool DW, bool DB, class Tile>
 __device__ __forceinline__ void consume_span(
     Tile& tile, const Inputs& inputs, const InputGrads& grads, FeatureSpan span,
@@ -372,7 +406,7 @@ __device__ __forceinline__ void consume_span(
                 if (owner >= 0 && lane < span.count) {
                     #pragma unroll
                     for (int i = 0; i < Path::XDim; ++i)
-                        atomicAdd(grads.dx + Index(owner) * kX + Path::XOffset
+                        atomicAdd(grads.dx + NodeOffset(owner) * kX + Path::XOffset
                             + channel * Path::XDim + i, dx[i]);
                 }
                 #pragma unroll
@@ -391,21 +425,7 @@ __device__ __forceinline__ void consume_span(
             dw = Path::template backward<DX, DY, DW || DB>(
                 inputs, e, src, tile.dst[row], channel, w, dx, dy);
         }
-        if constexpr (DY) {
-            #pragma unroll
-            for (int j = 0; j < Path::YDim; ++j) {
-                Element value = dy[j];
-                #pragma unroll
-                for (int d = kChannels / 2; d > 0; d >>= 1)
-                    value += __shfl_down_sync(0xffffffffu, value, d, kChannels);
-                if (lane == 0 && e >= 0) {
-                    if constexpr (kStageEdgeGrad)
-                        tile.dy[row * kY + Path::YOffset + j] += value;
-                    else
-                        atomicAdd(grads.dy + Index(e) * kY + Path::YOffset + j, value);
-                }
-            }
-        }
+        if constexpr (DY) add_edge_gradient<Path>(tile, grads, row, e, lane, dy);
         if constexpr (DW)
             if (lane < span.count) tile.weight()[row * kPanelLd + column] = dw;
         if constexpr (DB) bias_sum += dw;
@@ -414,7 +434,7 @@ __device__ __forceinline__ void consume_span(
         if (owner >= 0 && lane < span.count) {
             #pragma unroll
             for (int i = 0; i < Path::XDim; ++i)
-                atomicAdd(grads.dx + Index(owner) * kX + Path::XOffset
+                atomicAdd(grads.dx + NodeOffset(owner) * kX + Path::XOffset
                     + channel * Path::XDim + i, dx[i]);
         }
     }
@@ -424,8 +444,8 @@ template <class First, class Second, bool DX, bool DY, bool DW, bool DB, class T
 __device__ __forceinline__ void consume_pair(
     Tile& tile, const Inputs& inputs, const InputGrads& grads, FeaturePanel panel,
     Element (&bias_sum)[2]) {
-    static_assert(First::XOffset == Second::XOffset && First::YOffset == Second::YOffset);
-    static_assert(First::XDim == Second::XDim && First::YDim == Second::YDim);
+    static_assert(First::XOffset == Second::XOffset && First::XDim == Second::XDim);
+    constexpr bool ShareEdgeFeatures = First::YOffset == Second::YOffset && First::YDim == Second::YDim;
     static_assert(First::Channels == Second::Channels);
     const int lane = threadIdx.x % kChannels;
     const int row_begin = (threadIdx.x / kChannels) * kConsumerRows;
@@ -443,7 +463,7 @@ __device__ __forceinline__ void consume_pair(
                 if (owner >= 0 && lane < panel.count0) {
                     #pragma unroll
                     for (int i = 0; i < First::XDim; ++i)
-                        atomicAdd(grads.dx + Index(owner) * kX + First::XOffset
+                        atomicAdd(grads.dx + NodeOffset(owner) * kX + First::XOffset
                             + channel * First::XDim + i, dx[i]);
                 }
                 #pragma unroll
@@ -451,14 +471,14 @@ __device__ __forceinline__ void consume_pair(
                 owner = src;
             }
         }
-        Element dy[First::YDim] = {};
+        Element dy[First::YDim] = {}, dy_second[ShareEdgeFeatures ? 1 : Second::YDim] = {};
         Element h0 = 0, h1 = 0;
         if (e >= 0 && lane < panel.count0) {
             Element x[First::XDim], y[First::YDim];
             if constexpr (DY || DW || DB) {
                 #pragma unroll
                 for (int i = 0; i < First::XDim; ++i)
-                    x[i] = inputs.x[Index(src) * kX + First::XOffset + channel * First::XDim + i];
+                    x[i] = inputs.x[NodeOffset(src) * kX + First::XOffset + channel * First::XDim + i];
             }
             if constexpr (DX || DW || DB) {
                 #pragma unroll
@@ -476,23 +496,24 @@ __device__ __forceinline__ void consume_pair(
             }
             h0 = First::template backward_loaded<DX, DY, DW || DB>(
                 inputs, tile.dst[row], channel, w0, x, y, dx, dy);
-            h1 = Second::template backward_loaded<DX, DY, DW || DB>(
-                inputs, tile.dst[row], channel, w1, x, y, dx, dy);
+            if constexpr (ShareEdgeFeatures) {
+                h1 = Second::template backward_loaded<DX, DY, DW || DB>(
+                    inputs, tile.dst[row], channel, w1, x, y, dx, dy);
+            } else {
+                Element y_second[Second::YDim];
+                if constexpr (DX || DW || DB) {
+                    #pragma unroll
+                    for (int j = 0; j < Second::YDim; ++j)
+                        y_second[j] = inputs.y[Index(e) * kY + Second::YOffset + j];
+                }
+                h1 = Second::template backward_loaded<DX, DY, DW || DB>(
+                    inputs, tile.dst[row], channel, w1, x, y_second, dx, dy_second);
+            }
         }
         if constexpr (DY) {
-            #pragma unroll
-            for (int j = 0; j < First::YDim; ++j) {
-                Element value = dy[j];
-                #pragma unroll
-                for (int d = kChannels / 2; d > 0; d >>= 1)
-                    value += __shfl_down_sync(0xffffffffu, value, d, kChannels);
-                if (lane == 0 && e >= 0) {
-                    if constexpr (kStageEdgeGrad)
-                        tile.dy[row * kY + First::YOffset + j] += value;
-                    else
-                        atomicAdd(grads.dy + Index(e) * kY + First::YOffset + j, value);
-                }
-            }
+            add_edge_gradient<First>(tile, grads, row, e, lane, dy);
+            if constexpr (!ShareEdgeFeatures)
+                add_edge_gradient<Second>(tile, grads, row, e, lane, dy_second);
         }
         if constexpr (DW) {
             if (lane < panel.count0) {
@@ -509,7 +530,7 @@ __device__ __forceinline__ void consume_pair(
         if (owner >= 0 && lane < panel.count0) {
             #pragma unroll
             for (int i = 0; i < First::XDim; ++i)
-                atomicAdd(grads.dx + Index(owner) * kX + First::XOffset
+                atomicAdd(grads.dx + NodeOffset(owner) * kX + First::XOffset
                     + channel * First::XDim + i, dx[i]);
         }
     }
@@ -538,13 +559,13 @@ __device__ __forceinline__ void consume_y_pair(
                     if (lane < panel.count0) {
                         #pragma unroll
                         for (int i = 0; i < First::XDim; ++i)
-                            atomicAdd(grads.dx + Index(owner) * kX + First::XOffset
+                            atomicAdd(grads.dx + NodeOffset(owner) * kX + First::XOffset
                                 + channel0 * First::XDim + i, dx0[i]);
                     }
                     if (lane < panel.count1) {
                         #pragma unroll
                         for (int i = 0; i < Second::XDim; ++i)
-                            atomicAdd(grads.dx + Index(owner) * kX + Second::XOffset
+                            atomicAdd(grads.dx + NodeOffset(owner) * kX + Second::XOffset
                                 + channel1 * Second::XDim + i, dx1[i]);
                     }
                 }
@@ -570,7 +591,7 @@ __device__ __forceinline__ void consume_y_pair(
             if constexpr (DY || DW || DB) {
                 #pragma unroll
                 for (int i = 0; i < First::XDim; ++i)
-                    x[i] = inputs.x[Index(src) * kX + First::XOffset
+                    x[i] = inputs.x[NodeOffset(src) * kX + First::XOffset
                         + channel0 * First::XDim + i];
             }
             Element w = 0;
@@ -586,7 +607,7 @@ __device__ __forceinline__ void consume_y_pair(
             if constexpr (DY || DW || DB) {
                 #pragma unroll
                 for (int i = 0; i < Second::XDim; ++i)
-                    x[i] = inputs.x[Index(src) * kX + Second::XOffset
+                    x[i] = inputs.x[NodeOffset(src) * kX + Second::XOffset
                         + channel1 * Second::XDim + i];
             }
             Element w = 0;
@@ -597,21 +618,7 @@ __device__ __forceinline__ void consume_y_pair(
             h1 = Second::template backward_loaded<DX, DY, DW || DB>(
                 inputs, tile.dst[row], channel1, w, x, y, dx1, dy);
         }
-        if constexpr (DY) {
-            #pragma unroll
-            for (int j = 0; j < First::YDim; ++j) {
-                Element value = dy[j];
-                #pragma unroll
-                for (int d = kChannels / 2; d > 0; d >>= 1)
-                    value += __shfl_down_sync(0xffffffffu, value, d, kChannels);
-                if (lane == 0 && e >= 0) {
-                    if constexpr (kStageEdgeGrad)
-                        tile.dy[row * kY + First::YOffset + j] += value;
-                    else
-                        atomicAdd(grads.dy + Index(e) * kY + First::YOffset + j, value);
-                }
-            }
-        }
+        if constexpr (DY) add_edge_gradient<First>(tile, grads, row, e, lane, dy);
         if constexpr (DW) {
             if (lane < panel.count0) tile.weight()[row * kPanelLd + lane] = h0;
             if (lane < panel.count1) tile.weight()[row * kPanelLd + kChannels + lane] = h1;
@@ -626,13 +633,13 @@ __device__ __forceinline__ void consume_y_pair(
             if (lane < panel.count0) {
                 #pragma unroll
                 for (int i = 0; i < First::XDim; ++i)
-                    atomicAdd(grads.dx + Index(owner) * kX + First::XOffset
+                    atomicAdd(grads.dx + NodeOffset(owner) * kX + First::XOffset
                         + channel0 * First::XDim + i, dx0[i]);
             }
             if (lane < panel.count1) {
                 #pragma unroll
                 for (int i = 0; i < Second::XDim; ++i)
-                    atomicAdd(grads.dx + Index(owner) * kX + Second::XOffset
+                    atomicAdd(grads.dx + NodeOffset(owner) * kX + Second::XOffset
                         + channel1 * Second::XDim + i, dx1[i]);
             }
         }
@@ -728,25 +735,29 @@ __device__ __forceinline__ void backward_panels(
 '''
         f"{reduce_projection}"
         r'''            constexpr bool reuse_projection = (DX || DY) && kFeatureBlocks == 1;
-            if constexpr (kProjectionParts == 2) {
-                if constexpr (!reuse_projection) {
-                    load_projection<kHighFeatures>(tile, inputs.projection, panel_index,
-                        feature_base + kProjectionTile);
+            const Element* dw = tile.weight() + mma_row * kPanelLd;
+            if constexpr (kProjectionParts == 2 && kKeepProjection && reuse_projection) {
+                accumulate_edge_features<LowFeatureMma, HighFeatureMma>(
+                    dphi_low, dw, tile.projection() + low_feature * kPanelLd,
+                    &dphi_high, tile.projection() + (kProjectionTile + high_feature) * kPanelLd);
+            } else {
+                if constexpr (kProjectionParts == 2) {
+                    if constexpr (!reuse_projection) {
+                        load_projection<kHighFeatures>(tile, inputs.projection, panel_index,
+                            feature_base + kProjectionTile);
+                        __syncthreads();
+                    }
+                    accumulate_edge_features<HighFeatureMma>(dphi_high, dw,
+                        tile.projection() + high_feature * kPanelLd);
                     __syncthreads();
                 }
-                accumulate_edge_features<HighFeatureMma>(dphi_high,
-                    tile.weight() + mma_row * kPanelLd,
-                    tile.projection() + (high_feature + (kKeepProjection && reuse_projection ? kProjectionTile : 0)) * kPanelLd);
-                if constexpr (!kKeepProjection || !reuse_projection)
+                if constexpr (!reuse_projection || kProjectionParts == 2) {
+                    load_projection<kProjectionTile>(tile, inputs.projection, panel_index, feature_base);
                     __syncthreads();
+                }
+                accumulate_edge_features<LowFeatureMma>(dphi_low, dw,
+                    tile.projection() + low_feature * kPanelLd);
             }
-            if constexpr (!reuse_projection || (kProjectionParts == 2 && !kKeepProjection)) {
-                load_projection<kProjectionTile>(tile, inputs.projection, panel_index, feature_base);
-                __syncthreads();
-            }
-            accumulate_edge_features<LowFeatureMma>(dphi_low,
-                tile.weight() + mma_row * kPanelLd,
-                tile.projection() + low_feature * kPanelLd);
         }
         __syncthreads();
     }
@@ -1005,9 +1016,17 @@ def pair_weight_chunks(specs, channel_chunk):
             key = tuple(spec[name] for name in (
                 "x_offset", "y_offset", "d1", "d2", "channels")) + (channel,)
             buckets[key].append((path, channel, min(channel_chunk, spec["channels"] - channel)))
-    pairs, leftovers = [], []
+    pairs = []
+    source_buckets = defaultdict(list)
     for key in sorted(buckets):
         group = buckets[key]
+        pairs.extend((group[i], group[i + 1], True) for i in range(0, len(group) - 1, 2))
+        if len(group) % 2:
+            input_offset, _, input_dim, _, channels, channel = key
+            source_buckets[input_offset, input_dim, channels, channel].append(group[-1])
+    leftovers = []
+    for key in sorted(source_buckets):
+        group = source_buckets[key]
         pairs.extend((group[i], group[i + 1], True) for i in range(0, len(group) - 1, 2))
         if len(group) % 2:
             leftovers.append(group[-1])
@@ -1061,10 +1080,20 @@ def make_source(op, radial_dim, needs, use_bias=False, *, row_budget=0, shared_b
             pairs, channel_chunk = compact, width
     # Use more warps for a larger row tile while preserving each warp's GEMM shape.
     prefer_wide_rows = allow_wide_rows and len(pairs) > 1
+    narrow_angular_tile = (
+        all(needs[:3]) and not needs[3] and op.in2_dim > warp_size // 2
+        and all(spec["channels"] == op.max_channels for spec in op.generated_specs)
+    )
     rows = 32
-    if radial_dim <= 64 or prefer_wide_rows:
+    if radial_dim <= 64 or (prefer_wide_rows and not narrow_angular_tile):
         rows = edge_tile_rows(op, radial_dim, channel_chunk, needs, row_budget)
-    wide_rows = prefer_wide_rows and rows > 32
+    short_adjoint = (
+        all(needs[:3]) and not needs[3] and radial_dim <= warp_size // 2
+        and op.in2_dim <= warp_size // 4
+        and all(max(spec["d1"], spec["d2"], spec["d3"]) <= warp_size // 8
+                for spec in op.generated_specs)
+    )
+    wide_rows = rows > 32 and (prefer_wide_rows or short_adjoint)
     split_input_adjoints = False
     # Splitting keeps the large edge-gradient tile and radial adjoint out of the same CTA.
     if (rows == 32 and 64 < radial_dim <= 128 and op.in2_dim > warp_size
@@ -1144,6 +1173,7 @@ constexpr int kRows = {rows};
 constexpr int kThreads = {256 if wide_rows else 128};
 constexpr int kResidentBlocks = {2 if wide_rows else 3};
 constexpr int kChannels = {channel_chunk};
+using NodeOffset = std::make_unsigned_t<Index>;
 constexpr int kX = {op.in1_dim};
 constexpr int kY = {op.in2_dim};
 constexpr int kOut = {op.out_dim};

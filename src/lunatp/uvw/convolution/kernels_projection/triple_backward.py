@@ -4,7 +4,7 @@ from functools import lru_cache
 
 import torch
 
-from .utils import channel_index, weight_specs
+from .utils import channel_index, forward_shards, weight_specs
 
 from .....utils.extension import get_cuda_arch, get_device_properties, load_cuda_extension, shared_memory_budget
 from .....utils.precision import float_literal
@@ -12,6 +12,8 @@ from ....utils.layout import build_signed_ij_classes
 from ....utils.runtime import DERIVATIVE_STREAM_SOURCE
 
 RECEIVER_RADIAL_TILE = 64
+RECEIVER_EDGE_ROWS = 32
+RECEIVERS_PER_BLOCK = 4
 RECEIVER_FEATURE_COMPONENTS = 8
 RECEIVER_PROJECTION_COMPONENTS = 4
 
@@ -1854,7 +1856,7 @@ constexpr bool ProjectionOutput = {layout["projection_output"]};
 constexpr bool ProjectionDirections = {layout["projection_directions"]};
 constexpr int Threads = WarpThreads * PairGroup;
 constexpr int ReceiverGroup = {layout["group"]};
-constexpr int EdgeRows = 32;
+constexpr int EdgeRows = {RECEIVER_EDGE_ROWS};
 constexpr int Radial = {layout["radial"]};
 constexpr bool RegisterProjection = {layout["register_projection"]};
 constexpr int RadialLanes = {layout["radial_lanes"]};
@@ -2308,10 +2310,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {{
 '''
 
 
-def make_receiver_source(op, radial, projection_output, projection_directions, *, split_radial=False):
+def make_receiver_source(op, radial, projection_output, projection_directions, *, split_radial=False, pair_group=None):
     specs = weight_specs(op.meta)
     large_angular = any(max(spec["d1"], spec["d2"], spec["d3"]) > 5 for spec in specs)
-    pair_group = 2 if radial > 16 else 4
+    if pair_group is None:
+        pair_group = 2 if radial > 16 else 4
     cases, tiles = [], []
     radial_base_arg = ", radial_base" if split_radial else ""
     for path, spec in enumerate(specs):
@@ -2345,7 +2348,7 @@ def make_receiver_source(op, radial, projection_output, projection_directions, *
         lines += ["    });", "    break;"]
         cases.append("\n".join(lines))
     layout = {
-        "group": 4, "pair_group": pair_group, "radial": radial,
+        "group": RECEIVERS_PER_BLOCK, "pair_group": pair_group, "radial": radial,
         "radial_lanes": 1 << (radial - 1).bit_length(),
         "projection_output": str(projection_output).lower(),
         "projection_directions": str(projection_directions).lower(),
@@ -2397,9 +2400,10 @@ def make_receiver_source(op, radial, projection_output, projection_directions, *
 
 
 @lru_cache(maxsize=128)
-def load_receiver(op, arch, radial, device, projection_output, projection_directions, *, split_radial=False):
+def load_receiver(op, arch, radial, device, projection_output, projection_directions, *, split_radial=False,
+                  pair_group=None):
     source = make_receiver_source(op, radial, projection_output, projection_directions,
-                                  split_radial=split_radial)
+                                  split_radial=split_radial, pair_group=pair_group)
     extension = load_native(op, "lunatp_uvwconv_weight_triple_receiver", source, arch)
     extension.configure(device)
     return extension
@@ -3032,6 +3036,32 @@ def small_receiver_min_neighbors(op, radial):
     if angular <= 7 and min_width >= 16 and max_width <= 32:
         return 16
     return None
+
+
+@lru_cache(maxsize=32)
+def narrow_receiver_tiles(op, radial, device):
+    specs = op.meta["generated_specs"]
+    if not specs:
+        return 0, 0
+    width = max(spec["out_channels"] for spec in specs)
+    components = max(max(spec["d1"], spec["d2"], spec["d3"]) for spec in specs)
+    if width > 16 or components > 16:
+        return 0, 0
+
+    shared_budget = shared_memory_budget(get_device_properties(device), 2)
+    # PairBuffers retains the three projection directions, two receiver
+    # moments, and one edge panel. Budget the full projection gradients.
+    projection = (3 * radial * (width + 1) + 3) // 4 * 4
+    angular = 4 * components * (2 * radial + RECEIVER_EDGE_ROWS + 1)
+    pair_bytes = 16 * ((projection + angular + 2 * radial * width + 3) // 4)
+    staging = 3 * (width * components + radial * (RECEIVER_EDGE_ROWS + 1))
+    staging_bytes = 16 * ((staging + 3) // 4)
+    for pair_group in (4, 2):
+        if pair_group * pair_bytes + staging_bytes <= shared_budget:
+            tiles = sum((spec["in_channels"] * spec["edge_channels"] + pair_group - 1) // pair_group
+                        for spec in specs)
+            return pair_group, tiles
+    return 0, 0
 
 
 def receiver_derivatives(*, tiled=False):
@@ -4129,6 +4159,15 @@ def run(op, x, y, phi, projection, g, rx, ry, rphi, rprojection,
     dense = receiver_work and y.shape[0] >= 16 * x.shape[0]
     min_neighbors = small_receiver_dispatch_threshold(op, radial) if receiver_work and radial <= 32 else None
     use_small = min_neighbors is not None and y.shape[0] >= min_neighbors * x.shape[0]
+    receiver_pairs = None
+    if (not use_small and dense and radial <= 16
+            and any(needs[i] for i in (0, 1, 4, 5, 6))
+            and any(needs[i] for i in (2, 3, 7, 8))):
+        pairs, tiles = narrow_receiver_tiles(op, radial, x.device)
+        blocks = ((x.shape[0] + RECEIVERS_PER_BLOCK - 1) // RECEIVERS_PER_BLOCK) * tiles
+        if pairs and blocks < 2**31:
+            use_small = True
+            receiver_pairs = pairs
     tiled_radial = radial > 32 and dense
     full_directions = all(needs) and all(
         value is not None for value in (rx, ry, rphi, rprojection, sx, sy, sphi, sprojection, sg)
@@ -4138,7 +4177,12 @@ def run(op, x, y, phi, projection, g, rx, ry, rphi, rprojection,
     use_signed = tiled_radial and full_directions and use_dense_angular_projection(op)
     single_receiver_tile = radial <= RECEIVER_RADIAL_TILE
     use_factored = use_signed and single_receiver_tile
-    use_tiled = tiled_radial and not use_signed and use_tiled_receiver_plan(op)
+    wide_panels = (
+        dense and not tiled_radial and op.index_bits == 32
+        and all(s["out_channels"] > 32 for s in op.meta["generated_specs"])
+        and forward_shards(graph, y.shape[0], x.shape[0])[0] is None
+    )
+    use_tiled = (tiled_radial or wide_panels) and not use_signed and use_tiled_receiver_plan(op)
     use_frozen = (
         tiled_radial and single_receiver_tile
         and rprojection is None and sprojection is None and not needs[3] and not needs[8]
@@ -4182,7 +4226,7 @@ def run(op, x, y, phi, projection, g, rx, ry, rphi, rprojection,
         extension = load_receiver(
             op, arch, radial_slice if use_split_receiver else radial, x.get_device(),
             outputs[3] is not None or outputs[8] is not None, projection_directions,
-            split_radial=use_split_receiver,
+            split_radial=use_split_receiver, pair_group=receiver_pairs,
         )
         extension.run_receiver(
             x, y, phi, projection, g, (rx, ry, rphi, rprojection),
