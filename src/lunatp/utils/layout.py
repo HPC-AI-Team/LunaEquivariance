@@ -543,7 +543,7 @@ def compiled_operator(config: str) -> Any:
     return restore_compiled_operator(config)
 
 
-@torch.compiler.assume_constant_result
+@torch.compiler.assume_constant_result  # type: ignore[untyped-decorator]
 def compiled_wide_operator(config: str) -> Any:
     op = compiled_operator(config)
     prepare_indexing(op)
