@@ -17,6 +17,45 @@ pip install LunaEquivariance
 
 See the [installation guide](installation.md) for requirements and setup.
 
+## Inference performance
+
+On a single NVIDIA H100 (80 GB), LunaEq achieves inference speedups of **13.0–22.7×** over e3nn
+and **2.0–3.7×** over OpenEq. With [fused radial projection](operators/tensor_product_conv.md#fused-radial-projection),
+LunaEq scales to systems with **15.4–41.4×** and **3.5–8.2×** as many atoms as e3nn and OpenEq, respectively.
+
+<div class="inference-legend">
+  <span><b style="color: #555b60">●</b> e3nn</span>
+  <span><b style="color: #388453">▲</b> cuEq</span>
+  <span><b style="color: #ca590f">◆</b> OpenEq</span>
+  <span><b style="color: #7968b2">★</b> LunaEq</span>
+  <span><b style="color: #006cc5">★</b> LunaEq (fused projection)</span>
+  <span>╌× OOM</span>
+</div>
+
+````{container} inference-curves
+
+```{image} assets/performance/mace_scaling.svg
+:alt: MACE-MP-0 medium inference time versus silicon atom count on H100
+:width: 100%
+```
+
+```{image} assets/performance/nequip_scaling.svg
+:alt: NequIP-OAM-XL inference time versus silicon atom count on H100
+:width: 100%
+```
+
+```{image} assets/performance/sevennet_scaling.svg
+:alt: SevenNet-Omni-i12 inference time versus silicon atom count on H100
+:width: 100%
+```
+
+```{image} assets/performance/prophet_scaling.svg
+:alt: Prophet-OAME-MBD inference time versus silicon atom count on H100
+:width: 100%
+```
+
+````
+
 ## Documentation
 
 - [Supported operations](operators.rst): available operators and supported configurations.
