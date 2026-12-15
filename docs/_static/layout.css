@@ -70,3 +70,25 @@
     overflow-wrap: anywhere;
   }
 }
+
+.inference-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.25rem 1.15rem;
+  font-size: 0.9rem;
+  margin-block: 1.5rem 0.75rem;
+}
+
+.inference-legend span {
+  white-space: nowrap;
+}
+
+.inference-curves.container {
+  max-width: none;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19.5rem), 1fr));
+  gap: 0.8rem;
+  margin-bottom: 1rem;
+}
